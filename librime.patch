@@ -1354,8 +1354,112 @@ index 718d48d4..090a4d05 100644
            if (k->second.type < edge_type)
              edge_type = k->second.type;
            ++k;
+diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
+index 7cf9ce17..fcbc09c3 100644
+--- a/src/rime/gear/poet.cc
++++ b/src/rime/gear/poet.cc
+@@ -192,7 +192,8 @@ struct DynamicProgramming {
+ template <class Strategy>
+ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+                                             size_t total_length,
+-                                            const string& preceding_text) {
++                                            const string& preceding_text,
++                                            ExtensionCost extension_cost) {
+   map<int, typename Strategy::State> states;
+   Strategy::Initiate(states[0]);
+   for (const auto& sv : graph) {
+@@ -202,7 +203,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+     DLOG(INFO) << "start pos: " << start_pos;
+     const auto& source_state = states[start_pos];
+     const auto update =
+-        [this, &states, &sv, start_pos, total_length, &preceding_text]
++        [this, &states, &sv, start_pos, total_length, &preceding_text,
++         &extension_cost]
+         (const Line& candidate) {
+           for (const auto& ev : sv.second) {
+             size_t end_pos = ev.first;
+@@ -216,12 +218,20 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+             for (const auto& entry : entries) {
+               const string& context =
+                   candidate.empty() ? preceding_text : candidate.context();
++              // Round 18 (B-line): fold the caller's per-extension
++              // precision cost (e.g. per shortened middle syllable)
++              // into the line weight, so stretched readings lose beam
++              // slots to exact readings of the same input.
++              double cost = extension_cost ?
++                  extension_cost(*entry, start_pos, end_pos,
++                                 candidate.empty(), is_rear) : 0.0;
+               double weight = candidate.weight +
+                               Grammar::Evaluate(context,
+                                                 entry->text,
+                                                 entry->weight,
+                                                 is_rear,
+-                                                grammar_.get());
++                                                grammar_.get()) +
++                              cost;
+               Line new_line{&candidate, entry.get(), end_pos, weight};
+               Line& best = Strategy::BestLineToUpdate(target_state, new_line);
+               if (best.empty() || compare_(best, new_line)) {
+@@ -249,12 +259,13 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+ 
+ an<Sentence> Poet::MakeSentence(const WordGraph& graph,
+                                 size_t total_length,
+-                                const string& preceding_text) {
++                                const string& preceding_text,
++                                ExtensionCost extension_cost) {
+   return grammar_ ?
+       MakeSentenceWithStrategy<BeamSearch>(
+-          graph, total_length, preceding_text) :
++          graph, total_length, preceding_text, extension_cost) :
+       MakeSentenceWithStrategy<DynamicProgramming>(
+-          graph, total_length, preceding_text);
++          graph, total_length, preceding_text, extension_cost);
+ }
+ 
+ }  // namespace rime
+diff --git a/src/rime/gear/poet.h b/src/rime/gear/poet.h
+index c9cc822e..18337ec3 100644
+--- a/src/rime/gear/poet.h
++++ b/src/rime/gear/poet.h
+@@ -28,6 +28,16 @@ class Poet {
+   // Line "less", used to compare composed line of the same input range.
+   using Compare = function<bool (const Line&, const Line&)>;
+ 
++  // Round 18 (B-line): per-extension precision cost of a sentence
++  // component. Called for each dict entry appended to a beam line;
++  // returns a (usually negative) weight adjustment, 0 when the entry's
++  // reading is exact. Arguments are the entry, its span in
++  // syllable-graph coordinates, and whether it is the first / last word
++  // of the sentence being built. Null means no cost (old behavior).
++  using ExtensionCost = function<double(const DictEntry& entry,
++                                        size_t start, size_t end,
++                                        bool is_first, bool is_last)>;
++
+   static bool CompareWeight(const Line& one, const Line& other);
+   static bool LeftAssociateCompare(const Line& one, const Line& other);
+ 
+@@ -37,7 +47,8 @@ class Poet {
+ 
+   an<Sentence> MakeSentence(const WordGraph& graph,
+                             size_t total_length,
+-                            const string& preceding_text);
++                            const string& preceding_text,
++                            ExtensionCost extension_cost = nullptr);
+ 
+   template <class TranslatorT>
+   an<Translation> ContextualWeighted(an<Translation> translation,
+@@ -59,7 +70,8 @@ class Poet {
+   template <class Strategy>
+   an<Sentence> MakeSentenceWithStrategy(const WordGraph& graph,
+                                         size_t total_length,
+-                                        const string& preceding_text);
++                                        const string& preceding_text,
++                                        ExtensionCost extension_cost);
+ 
+   const Language* language_;
+   the<Grammar> grammar_;
 diff --git a/src/rime/gear/script_translator.cc b/src/rime/gear/script_translator.cc
-index e220aed9..beb15608 100644
+index e220aed9..e5f24ec9 100644
 --- a/src/rime/gear/script_translator.cc
 +++ b/src/rime/gear/script_translator.cc
 @@ -9,8 +9,10 @@
@@ -1369,12 +1473,58 @@ index e220aed9..beb15608 100644
  #include <rime/composition.h>
  #include <rime/candidate.h>
  #include <rime/config.h>
-@@ -90,6 +92,15 @@ class ScriptSyllabifier : public PhraseSyllabifier {
+@@ -43,6 +45,28 @@ struct SyllabifyTask {
+   function<void (SyllabifyTask* task, size_t depth)> pop;
+ };
+ 
++// Round 18 (B-line): precision costs for shortened readings.
++// A syllable matched by a spelling shorter than its canonical spelling
++// (an abbreviation like ti->t, or a shortening derive rule like
++// gong->go / hou->ho) is an imprecise match: the input underdetermines
++// the syllable, so the same keystrokes also spell unrelated words.
++//  - Sentence beam: each shortened syllable that is neither the first
++//    nor the last syllable of the whole sentence costs
++//    kSentenceShortenedPenalty of line weight; each shortened first /
++//    last syllable costs kSentenceEdgeShortenedPenalty. The scale is
++//    the language model's own: one non-collocation transition costs
++//    12, so a shortened middle syllable forfeits one collocation's
++//    worth of credit, while an edge abbreviation -- often deliberate
++//    and load-bearing, cf. R18's first/last exemption -- costs a
++//    third of that. A reading that must be shortened (the input leaves
++//    no full spelling) is charged on every rival path alike, so the
++//    relative order of those paths is unchanged.
++//  - Direct-phrase quality: each shortened syllable costs log(2) of
++//    log-frequency, i.e. halves the phrase's effective frequency.
++const double kSentenceShortenedPenalty = 12.0;
++const double kSentenceEdgeShortenedPenalty = 4.0;
++const double kQualityPenaltyPerShortened = 0.6931471805599453;  // log(2)
++
+ static bool syllabify_dfs(SyllabifyTask* task,
+                           size_t depth, size_t current_pos) {
+   if (depth == task->code.size()) {
+@@ -90,6 +114,32 @@ class ScriptSyllabifier : public PhraseSyllabifier {
    string GetPreeditString(const Phrase& cand) const;
    string GetOriginalSpelling(const Phrase& cand) const;
    bool IsCandidateCorrection(const Phrase& cand) const;
 +  bool IsShortAbbrevTail(const Phrase& cand) const;
 +  bool HasAbbreviatedMiddleSyllable(const Phrase& cand) const;
++  // Round 18 (B-line): per-syllable "shortened" flags for a raw entry
++  // code at syllable-graph span (start, end): flags[i] is true iff
++  // syllable i is matched by a spelling shorter than its canonical
++  // spelling (an abbreviation like ti->t, or a shortening derive rule
++  // like gong->go / hou->ho) on the longest-spelling-favoring
++  // segmentation of the span. A full spelling is never shortened.
++  // Delimiters in the input (26-key "'") do not count toward the
++  // consumed length. All-false when the spelling cannot be decoded.
++  vector<char> ShortenedSyllableFlags(const Code& code,
++                                      size_t start, size_t end) const;
++  // Round 18 (B-line): true when a dict phrase is stretched -- R18's
++  // short-abbrev-tail / abbreviated-middle, or any shortened middle
++  // syllable (abbrev or shortening derive). Such a phrase is not an
++  // exact match: PrepareCandidate skips it from the direct list, and
++  // Evaluate's sentence gate must not count it either. Keep in sync
++  // with the skip conditions in PrepareCandidate.
++  bool IsStretchedPhrase(const Phrase& cand) const;
 +  // Round 18 (d1): same abbreviation checks as IsShortAbbrevTail /
 +  // HasAbbreviatedMiddleSyllable, but for a raw DictEntry at syllable
 +  // graph positions (start, end) -- used to prune the entry before it
@@ -1385,7 +1535,7 @@ index e220aed9..beb15608 100644
  
    const SyllableGraph& syllable_graph() const { return syllable_graph_; }
  
-@@ -126,7 +137,8 @@ class ScriptTranslation : public Translation {
+@@ -126,7 +176,8 @@ class ScriptTranslation : public Translation {
    void PrepareCandidate();
    template <class QueryResult>
    void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
@@ -1395,7 +1545,7 @@ index e220aed9..beb15608 100644
    an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
  
    ScriptTranslator* translator_;
-@@ -245,9 +257,88 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
+@@ -245,9 +296,88 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
      }
    }
    user_dict_->UpdateEntry(commit_entry, 1);
@@ -1484,7 +1634,7 @@ index e220aed9..beb15608 100644
  // ScriptSyllabifier implementation
  
  Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
-@@ -316,6 +407,225 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
+@@ -316,6 +446,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
    return false;
  }
  
@@ -1707,10 +1857,117 @@ index e220aed9..beb15608 100644
 +  return false;
 +}
 +
++vector<char> ScriptSyllabifier::ShortenedSyllableFlags(const Code& code,
++                                                       size_t start,
++                                                       size_t end) const {
++  vector<char> flags(code.size(), 0);
++  if (!translator_ || code.empty())
++    return flags;
++  // canonical syllable lengths, e.g. "yuan'gong'de'li'zhi" -> 4,4,2,2,3
++  string spelling = translator_->Spell(code);
++  if (spelling.empty())
++    return flags;
++  const auto& delimiters = translator_->delimiters();
++  char delim = delimiters.empty() ? '\'' : delimiters.at(0);
++  vector<size_t> canon;
++  size_t pos = 0;
++  while (true) {
++    size_t d = spelling.find(delim, pos);
++    string syl = (d == string::npos) ? spelling.substr(pos)
++                                     : spelling.substr(pos, d - pos);
++    canon.push_back(syl.length());
++    if (d == string::npos)
++      break;
++    pos = d + 1;
++  }
++  if (canon.size() != code.size())
++    return flags;
++  // walk the first (longest-spelling-favoring) segmentation of the span,
++  // recording how many non-delimiter input chars each syllable consumed
++  vector<size_t> consumed(code.size(), 0);
++  SyllabifyTask task{
++    code, syllable_graph_, end,
++    [&](SyllabifyTask* task, size_t depth,
++        size_t current_pos, size_t next_pos) {
++      size_t n = 0;
++      for (size_t i = current_pos; i < next_pos && i < input_.length(); ++i) {
++        if (delimiters.find(input_[i]) == string::npos)
++          ++n;
++      }
++      consumed[depth] = n;
++    },
++    [&](SyllabifyTask* task, size_t depth) { consumed[depth] = 0; }};
++  if (syllabify_dfs(&task, 0, start)) {
++    for (size_t i = 0; i < code.size(); ++i) {
++      flags[i] = (consumed[i] < canon[i]) ? 1 : 0;
++    }
++  }
++  return flags;
++}
++
++bool ScriptSyllabifier::IsStretchedPhrase(const Phrase& cand) const {
++  if (IsShortAbbrevTail(cand) || HasAbbreviatedMiddleSyllable(cand))
++    return true;
++  auto flags = ShortenedSyllableFlags(cand.code(),
++                                      cand.start() - start_,
++                                      cand.end() - start_);
++  for (size_t i = 1; i + 1 < flags.size(); ++i) {
++    if (flags[i])
++      return true;
++  }
++  return false;
++}
++
  string ScriptSyllabifier::GetPreeditString(const Phrase& cand) const {
    const auto& delimiters = translator_->delimiters();
    std::stack<size_t> lengths;
-@@ -468,43 +778,71 @@ void ScriptTranslation::PrepareCandidate() {
+@@ -368,9 +778,43 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+   if (!phrase_ && !user_phrase_)
+     return false;
+   // make sentences when there is no exact-matching phrase candidate
++  // Round 18 (B-line): a stretched full-span phrase (abbreviated /
++  // shortened middle syllable, or short abbrev tail) is not an exact
++  // match -- it would be skipped from the direct list anyway -- so it
++  // must not block the sentence either, or a correct sentence that is
++  // not in the dictionary (e.g. 那就剩) could never surface. Scan the
++  // buckets from longest down for the first surviving phrase; the
++  // stretched entries consumed here are exactly the ones
++  // PrepareCandidate would skip, and fully consumed buckets are
++  // dropped so iteration never Peeks an exhausted iterator.
++  // User phrases always survive (never skipped).
+   size_t translated_len = 0;
+-  if (phrase_ && !phrase_->empty())
+-    translated_len = (std::max)(translated_len, phrase_->rbegin()->first);
++  if (phrase_ && !phrase_->empty()) {
++    bool found = false;
++    vector<size_t> dropped_buckets;
++    for (auto it = phrase_->rbegin(); it != phrase_->rend() && !found;
++         ++it) {
++      auto& iter = it->second;
++      while (!iter.exhausted()) {
++        auto entry = iter.Peek();
++        if (!entry)
++          break;
++        Phrase cand(translator_->language(), "phrase",
++                    start_, start_ + it->first, entry);
++        if (!syllabifier_->IsStretchedPhrase(cand)) {
++          translated_len = it->first;
++          found = true;
++          break;
++        }
++        if (!iter.Next())
++          break;
++      }
++      if (!found)
++        dropped_buckets.push_back(it->first);
++    }
++    for (size_t end_pos : dropped_buckets)
++      phrase_->erase(end_pos);
++  }
+   if (user_phrase_ && !user_phrase_->empty())
+     translated_len = (std::max)(translated_len, user_phrase_->rbegin()->first);
+   if (translated_len < consumed &&
+@@ -468,43 +912,102 @@ void ScriptTranslation::PrepareCandidate() {
      candidate_ = sentence_;
      return;
    }
@@ -1808,7 +2065,38 @@ index e220aed9..beb15608 100644
 +        cand = nullptr;
 +        continue;
 +      }
-+      cand->set_quality(std::exp(entry->weight) +
++      // Round 18 (B-line, direction 2): precision cost on top of the
++      // R18 checks above (which stay untouched). A middle syllable
++      // matched by a shortened spelling -- an abbreviation OR a
++      // shortening derive rule (gong->go, hou->ho), which the graph
++      // types as a normal spelling so the abbrev checks cannot see it
++      // -- stretches the phrase the same way, so the phrase is skipped
++      // like an abbreviated-middle one. Surviving phrases pay a
++      // quality cost of log(2) of log-frequency per shortened syllable
++      // (first/last included): a stretched long word loses to an exact
++      // short reading of the same span in any quality comparison.
++      auto shortened_flags = syllabifier_->ShortenedSyllableFlags(
++          entry->code, cand->start() - start_, cand->end() - start_);
++      size_t shortened_count = 0;
++      bool shortened_middle = false;
++      for (size_t i = 0; i < shortened_flags.size(); ++i) {
++        if (!shortened_flags[i])
++          continue;
++        ++shortened_count;
++        if (i > 0 && i + 1 < shortened_flags.size())
++          shortened_middle = true;
++      }
++      if (shortened_middle) {
++        // advance past this entry and try the next one
++        if (!iter.Next()) {
++          ++phrase_iter_;
++        }
++        cand = nullptr;
++        continue;
++      }
++      cand->set_quality(std::exp(entry->weight -
++                                 kQualityPenaltyPerShortened *
++                                     shortened_count) +
 +                       translator_->initial_quality() +
 +                       (IsNormalSpelling() ? 0 : -1));
 +    }
@@ -1818,7 +2106,7 @@ index e220aed9..beb15608 100644
    }
    candidate_ = cand;
  }
-@@ -518,13 +856,26 @@ bool ScriptTranslation::CheckEmpty() {
+@@ -518,13 +1021,26 @@ bool ScriptTranslation::CheckEmpty() {
  template <class QueryResult>
  void ScriptTranslation::EnrollEntries(
      map<int, DictEntryList>& entries_by_end_pos,
@@ -1847,7 +2135,7 @@ index e220aed9..beb15608 100644
          if (!y.second.Next())
            break;
        }
-@@ -543,10 +894,12 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
+@@ -543,15 +1059,61 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
        EnrollEntries(same_start_pos,
                      user_dict->Lookup(syllable_graph,
                                        x.first,
@@ -1860,8 +2148,58 @@ index e220aed9..beb15608 100644
 +    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first),
 +                  x.first, true);
    }
++  // Round 18 (B-line, direction 1): sentence-level precision -- for
++  // every enrolled entry, record which of its syllables are matched by
++  // a shortened spelling (abbreviation or shortening derive rule) on
++  // this span, and charge Poet's beam a penalty per shortened syllable
++  // that is neither the first nor the last syllable of the whole
++  // sentence. A stretched word spelled out of short words ("马力+提升",
++  // "员工+的+离职") is clean word by word, so d1/R18 cannot see it;
++  // as a sentence its middle syllables are shortened, and the penalty
++  // lets the exact sentence ("那就+剩", "分别+什么时候") win the beam
++  // instead. A shortened syllable at the sentence head/tail (e.g. 新
++  // 的机制's zhi->zh) costs only the smaller edge penalty, and a
++  // reading that must be shortened is charged on every rival path
++  // alike; user phrases are charged the same soft penalty -- never
++  // skipped -- so a learned phrase keeps working from an abbreviated
++  // input.
++  map<const DictEntry*, vector<char>> shortened_flags;
++  for (const auto& sv : graph) {
++    for (const auto& ev : sv.second) {
++      for (const auto& entry : ev.second) {
++        shortened_flags[entry.get()] =
++            syllabifier_->ShortenedSyllableFlags(entry->code,
++                                                 sv.first, ev.first);
++      }
++    }
++  }
++  auto extension_cost = [&](const DictEntry& entry,
++                            size_t /*start*/, size_t /*end*/,
++                            bool is_first, bool is_last) {
++    auto it = shortened_flags.find(&entry);
++    if (it == shortened_flags.end())
++      return 0.0;
++    const auto& flags = it->second;
++    double cost = 0.0;
++    for (size_t i = 0; i < flags.size(); ++i) {
++      if (!flags[i])
++        continue;
++      if ((i == 0 && is_first) || (i + 1 == flags.size() && is_last))
++        cost -= kSentenceEdgeShortenedPenalty;
++      else
++        cost -= kSentenceShortenedPenalty;
++    }
++    return cost;
++  };
    if (auto sentence =
        poet_->MakeSentence(graph,
+                           syllable_graph.interpreted_length,
+-                          translator_->GetPrecedingText(start_))) {
++                          translator_->GetPrecedingText(start_),
++                          extension_cost)) {
+     sentence->Offset(start_);
+     sentence->set_syllabifier(syllabifier_);
+     return sentence;
 diff --git a/src/rime/gear/script_translator.h b/src/rime/gear/script_translator.h
 index a681a114..9e5703c5 100644
 --- a/src/rime/gear/script_translator.h
