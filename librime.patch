@@ -1355,20 +1355,151 @@ index 718d48d4..090a4d05 100644
              edge_type = k->second.type;
            ++k;
 diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
-index 7cf9ce17..fcbc09c3 100644
+index 7cf9ce17..82e9f5ca 100644
 --- a/src/rime/gear/poet.cc
 +++ b/src/rime/gear/poet.cc
-@@ -192,7 +192,8 @@ struct DynamicProgramming {
+@@ -7,6 +7,7 @@
+ // 2011-10-06 GONG Chen <chen.sst@gmail.com>
+ //
+ #include <algorithm>
++#include <deque>
+ #include <functional>
+ #include <rime/candidate.h>
+ #include <rime/config.h>
+@@ -109,21 +110,31 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
+   return false;
+ }
+ 
+-// keep the best line candidate per last phrase
+-using LineCandidates = hash_map<string, Line>;
++// Round 19: keep the best few lines per last phrase, not only the
++// single best. The single-best-per-last-word state killed correct
++// lines at dedup points (e.g. 26-key "xianzaidazidetiyan": the line
++// 现在|打字|的 lost the 的 slot to 现在打|子|的 and could never reach
++// 体验; 9-key 分别|什么 likewise lost the 什么 slot). Lines are held
++// in deques so predecessor pointers stay stable; a state's lines are
++// only mutated while earlier positions are being processed, before
++// any later line can point into them.
++constexpr size_t kLinesPerLastWord = 3;
++using LineCandidates = hash_map<string, std::deque<Line>>;
+ 
+ template <int N>
+ static vector<const Line*> find_top_candidates(
+     const LineCandidates& candidates, Poet::Compare compare) {
+   vector<const Line*> top;
+   top.reserve(N + 1);
+-  for (const auto& candidate : candidates) {
+-    auto pos = std::upper_bound(
+-        top.begin(), top.end(), &candidate.second,
+-        [&](const Line* a, const Line* b) { return compare(*b, *a); }); // desc
+-    if (pos - top.begin() >= N) continue;
+-    top.insert(pos, &candidate.second);
+-    if (top.size() > N) top.pop_back();
++  for (const auto& kv : candidates) {
++    for (const auto& line : kv.second) {
++      auto pos = std::upper_bound(
++          top.begin(), top.end(), &line,
++          [&](const Line* a, const Line* b) { return compare(*b, *a); }); // desc
++      if (pos - top.begin() >= N) continue;
++      top.insert(pos, &line);
++      if (top.size() > N) top.pop_back();
++    }
+   }
+   return top;
+ }
+@@ -136,7 +147,7 @@ struct BeamSearch {
+   static constexpr int kMaxLineCandidates = 7;
+ 
+   static void Initiate(State& initial_state) {
+-    initial_state.emplace("", Line::kEmpty);
++    initial_state[""].push_back(Line::kEmpty);
+   }
+ 
+   static void ForEachCandidate(const State& state,
+@@ -149,21 +160,39 @@ struct BeamSearch {
+     }
+   }
+ 
+-  static Line& BestLineToUpdate(State& state, const Line& new_line) {
+-    const auto& key = new_line.last_word();
+-    return state[key];
++  static void UpdateLine(State& state, const Line& new_line,
++                         Poet::Compare compare) {
++    auto& lines = state[new_line.last_word()];
++    // insert keeping descending order, cap at kLinesPerLastWord
++    auto pos = lines.begin();
++    while (pos != lines.end() && !compare(*pos, new_line)) ++pos;
++    if (pos == lines.end() && lines.size() >= kLinesPerLastWord) return;
++    lines.insert(pos, new_line);
++    if (lines.size() > kLinesPerLastWord) lines.pop_back();
+   }
+ 
+   static const Line& BestLineInState(const State& final_state,
+                                      Poet::Compare compare) {
+     const Line* best = nullptr;
+-    for (const auto& candidate : final_state) {
+-      if (!best || compare(*best, candidate.second)) {
+-        best = &candidate.second;
++    for (const auto& kv : final_state) {
++      for (const auto& line : kv.second) {
++        if (!best || compare(*best, line)) best = &line;
+       }
+     }
+     return best ? *best : Line::kEmpty;
+   }
++
++  static vector<const Line*> TopLinesInState(const State& final_state,
++                                             Poet::Compare compare,
++                                             size_t max_lines) {
++    vector<const Line*> all;
++    for (const auto& kv : final_state)
++      for (const auto& line : kv.second) all.push_back(&line);
++    std::sort(all.begin(), all.end(),
++              [&](const Line* a, const Line* b) { return compare(*b, *a); });
++    if (all.size() > max_lines) all.resize(max_lines);
++    return all;
++  }
+ };
+ 
+ struct DynamicProgramming {
+@@ -179,20 +208,31 @@ struct DynamicProgramming {
+     update(state);
+   }
+ 
+-  static Line& BestLineToUpdate(State& state, const Line& new_line) {
+-    return state;
++  static void UpdateLine(State& state, const Line& new_line,
++                         Poet::Compare compare) {
++    if (state.empty() || compare(state, new_line)) state = new_line;
+   }
+ 
+   static const Line& BestLineInState(const State& final_state,
+                                      Poet::Compare compare) {
+     return final_state;
+   }
++
++  static vector<const Line*> TopLinesInState(const State& final_state,
++                                             Poet::Compare compare,
++                                             size_t /*max_lines*/) {
++    if (final_state.empty()) return {};
++    return {&final_state};
++  }
+ };
+ 
  template <class Strategy>
- an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
-                                             size_t total_length,
+-an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+-                                            size_t total_length,
 -                                            const string& preceding_text) {
-+                                            const string& preceding_text,
-+                                            ExtensionCost extension_cost) {
++vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
++    const WordGraph& graph,
++    size_t total_length,
++    const string& preceding_text,
++    ExtensionCost extension_cost,
++    size_t max_sentences) {
    map<int, typename Strategy::State> states;
    Strategy::Initiate(states[0]);
    for (const auto& sv : graph) {
-@@ -202,7 +203,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -202,7 +242,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
      DLOG(INFO) << "start pos: " << start_pos;
      const auto& source_state = states[start_pos];
      const auto update =
@@ -1378,7 +1509,7 @@ index 7cf9ce17..fcbc09c3 100644
          (const Line& candidate) {
            for (const auto& ev : sv.second) {
              size_t end_pos = ev.first;
-@@ -216,12 +218,20 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -216,45 +257,100 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
              for (const auto& entry : entries) {
                const string& context =
                    candidate.empty() ? preceding_text : candidate.context();
@@ -1398,27 +1529,111 @@ index 7cf9ce17..fcbc09c3 100644
 +                                                grammar_.get()) +
 +                              cost;
                Line new_line{&candidate, entry.get(), end_pos, weight};
-               Line& best = Strategy::BestLineToUpdate(target_state, new_line);
-               if (best.empty() || compare_(best, new_line)) {
-@@ -249,12 +259,13 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+-              Line& best = Strategy::BestLineToUpdate(target_state, new_line);
+-              if (best.empty() || compare_(best, new_line)) {
+-                DLOG(INFO) << "updated line ending at " << end_pos
+-                           << " with text: ..." << new_line.last_word()
+-                           << " weight: " << new_line.weight;
+-                best = new_line;
+-              }
++              DLOG(INFO) << "line ending at " << end_pos
++                         << " with text: ..." << new_line.last_word()
++                         << " weight: " << new_line.weight;
++              Strategy::UpdateLine(target_state, new_line, compare_);
+             }
+           }
+         };
+     Strategy::ForEachCandidate(source_state, compare_, update);
+   }
+   auto found = states.find(total_length);
+-  if (found == states.end() || found->second.empty())
+-    return nullptr;
+-  const Line& best = Strategy::BestLineInState(found->second, compare_);
+-  auto sentence = New<Sentence>(language_);
+-  for (const auto* c : best.components()) {
+-    if (!c->entry) continue;
+-    sentence->Extend(*c->entry, c->end_pos, c->weight);
++  if (found == states.end())
++    return {};
++  // Round 19 (N-best sentences): return the top lines of the final
++  // state, best first, deduplicated by surface text (different
++  // segmentations of the same text keep only the best line). The
++  // single-sentence contract made every non-#1 sentence invisible:
++  // e.g. 那|就剩 sat at final-state #7 with no candidate slot.
++  // Round 19: deduplicate by surface text, and by component suffix
++  // (sentences differing only in their first word -- 现在/站在/先在
++  // variants with identical LM scores -- keep only the best).
++  vector<an<Sentence>> sentences;
++  vector<string> seen_texts;
++  vector<string> seen_suffixes;
++  for (const Line* line :
++       Strategy::TopLinesInState(found->second, compare_,
++                                 max_sentences * 8)) {
++    if (line->empty()) continue;
++    string suffix_key;
++    bool first = true;
++    for (const auto* c : line->components()) {
++      if (!c->entry) continue;
++      if (first) { first = false; continue; }
++      if (!suffix_key.empty()) suffix_key += "|";
++      suffix_key += c->entry->text;
++    }
++    bool dup = false;
++    for (const auto& t : seen_suffixes) {
++      if (t == suffix_key) { dup = true; break; }
++    }
++    if (dup) continue;
++    auto sentence = New<Sentence>(language_);
++    for (const auto* c : line->components()) {
++      if (!c->entry) continue;
++      sentence->Extend(*c->entry, c->end_pos, c->weight);
++    }
++    string text = sentence->text();
++    for (const auto& t : seen_texts) {
++      if (t == text) { dup = true; break; }
++    }
++    if (dup) continue;
++    seen_texts.push_back(text);
++    seen_suffixes.push_back(suffix_key);
++    sentences.push_back(sentence);
++    if (sentences.size() >= max_sentences) break;
+   }
+-  return sentence;
++  return sentences;
++}
++
++vector<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
++                                         size_t total_length,
++                                         const string& preceding_text,
++                                         ExtensionCost extension_cost,
++                                         size_t max_sentences) {
++  return grammar_ ?
++      MakeSentencesWithStrategy<BeamSearch>(
++          graph, total_length, preceding_text, extension_cost,
++          max_sentences) :
++      MakeSentencesWithStrategy<DynamicProgramming>(
++          graph, total_length, preceding_text, extension_cost,
++          max_sentences);
+ }
  
  an<Sentence> Poet::MakeSentence(const WordGraph& graph,
                                  size_t total_length,
 -                                const string& preceding_text) {
+-  return grammar_ ?
+-      MakeSentenceWithStrategy<BeamSearch>(
+-          graph, total_length, preceding_text) :
+-      MakeSentenceWithStrategy<DynamicProgramming>(
+-          graph, total_length, preceding_text);
 +                                const string& preceding_text,
 +                                ExtensionCost extension_cost) {
-   return grammar_ ?
-       MakeSentenceWithStrategy<BeamSearch>(
--          graph, total_length, preceding_text) :
-+          graph, total_length, preceding_text, extension_cost) :
-       MakeSentenceWithStrategy<DynamicProgramming>(
--          graph, total_length, preceding_text);
-+          graph, total_length, preceding_text, extension_cost);
++  auto sentences = MakeSentences(graph, total_length, preceding_text,
++                                 extension_cost, 1);
++  return sentences.empty() ? nullptr : sentences.front();
  }
  
  }  // namespace rime
 diff --git a/src/rime/gear/poet.h b/src/rime/gear/poet.h
-index c9cc822e..18337ec3 100644
+index c9cc822e..ce3c2430 100644
 --- a/src/rime/gear/poet.h
 +++ b/src/rime/gear/poet.h
 @@ -28,6 +28,16 @@ class Poet {
@@ -1438,32 +1653,48 @@ index c9cc822e..18337ec3 100644
    static bool CompareWeight(const Line& one, const Line& other);
    static bool LeftAssociateCompare(const Line& one, const Line& other);
  
-@@ -37,7 +47,8 @@ class Poet {
+@@ -37,7 +47,15 @@ class Poet {
  
    an<Sentence> MakeSentence(const WordGraph& graph,
                              size_t total_length,
 -                            const string& preceding_text);
 +                            const string& preceding_text,
 +                            ExtensionCost extension_cost = nullptr);
++
++  // Round 19: N-best sentences, best first, deduplicated by text.
++  vector<an<Sentence>> MakeSentences(const WordGraph& graph,
++                                     size_t total_length,
++                                     const string& preceding_text,
++                                     ExtensionCost extension_cost = nullptr,
++                                     size_t max_sentences = 5);
  
    template <class TranslatorT>
    an<Translation> ContextualWeighted(an<Translation> translation,
-@@ -59,7 +70,8 @@ class Poet {
+@@ -57,9 +75,12 @@ class Poet {
+ 
+  private:
    template <class Strategy>
-   an<Sentence> MakeSentenceWithStrategy(const WordGraph& graph,
-                                         size_t total_length,
+-  an<Sentence> MakeSentenceWithStrategy(const WordGraph& graph,
+-                                        size_t total_length,
 -                                        const string& preceding_text);
-+                                        const string& preceding_text,
-+                                        ExtensionCost extension_cost);
++  vector<an<Sentence>> MakeSentencesWithStrategy(
++      const WordGraph& graph,
++      size_t total_length,
++      const string& preceding_text,
++      ExtensionCost extension_cost,
++      size_t max_sentences);
  
    const Language* language_;
    the<Grammar> grammar_;
 diff --git a/src/rime/gear/script_translator.cc b/src/rime/gear/script_translator.cc
-index e220aed9..e5f24ec9 100644
+index e220aed9..f8203c45 100644
 --- a/src/rime/gear/script_translator.cc
 +++ b/src/rime/gear/script_translator.cc
-@@ -9,8 +9,10 @@
+@@ -7,10 +7,13 @@
+ // 2011-07-10 GONG Chen <chen.sst@gmail.com>
+ //
  #include <algorithm>
++#include <deque>
  #include <stack>
  #include <cmath>
 +#include <utf8.h>
@@ -1473,7 +1704,7 @@ index e220aed9..e5f24ec9 100644
  #include <rime/composition.h>
  #include <rime/candidate.h>
  #include <rime/config.h>
-@@ -43,6 +45,28 @@ struct SyllabifyTask {
+@@ -43,6 +46,28 @@ struct SyllabifyTask {
    function<void (SyllabifyTask* task, size_t depth)> pop;
  };
  
@@ -1502,7 +1733,7 @@ index e220aed9..e5f24ec9 100644
  static bool syllabify_dfs(SyllabifyTask* task,
                            size_t depth, size_t current_pos) {
    if (depth == task->code.size()) {
-@@ -90,6 +114,32 @@ class ScriptSyllabifier : public PhraseSyllabifier {
+@@ -90,6 +115,32 @@ class ScriptSyllabifier : public PhraseSyllabifier {
    string GetPreeditString(const Phrase& cand) const;
    string GetOriginalSpelling(const Phrase& cand) const;
    bool IsCandidateCorrection(const Phrase& cand) const;
@@ -1535,17 +1766,36 @@ index e220aed9..e5f24ec9 100644
  
    const SyllableGraph& syllable_graph() const { return syllable_graph_; }
  
-@@ -126,7 +176,8 @@ class ScriptTranslation : public Translation {
+@@ -126,8 +177,10 @@ class ScriptTranslation : public Translation {
    void PrepareCandidate();
    template <class QueryResult>
    void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
 -                     const an<QueryResult>& query_result);
+-  an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
 +                     const an<QueryResult>& query_result,
 +                     size_t start, bool skip_abbrev);
-   an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
++  vector<an<Sentence>> MakeSentences(Dictionary* dict,
++                                     UserDictionary* user_dict);
  
    ScriptTranslator* translator_;
-@@ -245,9 +296,88 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
+   Poet* poet_;
+@@ -136,7 +189,14 @@ class ScriptTranslation : public Translation {
+ 
+   an<DictEntryCollector> phrase_;
+   an<UserDictEntryCollector> user_phrase_;
+-  an<Sentence> sentence_;
++  // Round 19: N-best sentences, best first; PrepareCandidate serves
++  // them in order before dict phrases (the old single sentence_ was
++  // always candidate #1; ranks 2..K now occupy the next slots).
++  std::deque<an<Sentence>> sentences_;
++  // Round 19: shortened-syllable flags computed during enrollment,
++  // reused by MakeSentences' extension cost (avoids a second DFS
++  // per enrolled entry).
++  map<const DictEntry*, vector<char>> enrolled_flags_;
+ 
+   an<Phrase> candidate_ = nullptr;
+ 
+@@ -245,9 +305,88 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
      }
    }
    user_dict_->UpdateEntry(commit_entry, 1);
@@ -1634,7 +1884,7 @@ index e220aed9..e5f24ec9 100644
  // ScriptSyllabifier implementation
  
  Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
-@@ -316,6 +446,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
+@@ -316,6 +455,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
    return false;
  }
  
@@ -1921,7 +2171,7 @@ index e220aed9..e5f24ec9 100644
  string ScriptSyllabifier::GetPreeditString(const Phrase& cand) const {
    const auto& delimiters = translator_->delimiters();
    std::stack<size_t> lengths;
-@@ -368,9 +778,43 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+@@ -368,14 +787,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
    if (!phrase_ && !user_phrase_)
      return false;
    // make sentences when there is no exact-matching phrase candidate
@@ -1967,8 +2217,34 @@ index e220aed9..e5f24ec9 100644
    if (user_phrase_ && !user_phrase_->empty())
      translated_len = (std::max)(translated_len, user_phrase_->rbegin()->first);
    if (translated_len < consumed &&
-@@ -468,43 +912,102 @@ void ScriptTranslation::PrepareCandidate() {
-     candidate_ = sentence_;
+       syllable_graph.edges.size() > 1) {  // at least 2 syllables required
+-    sentence_ = MakeSentence(dict, user_dict);
++    for (auto& s : MakeSentences(dict, user_dict))
++      sentences_.push_back(s);
+   }
+ 
+   if (phrase_)
+@@ -391,9 +845,9 @@ bool ScriptTranslation::Next() {
+     is_correction = false;
+     if (exhausted())
+       return false;
+-    if (sentence_) {
+-      sentence_.reset();
+-      return !CheckEmpty();
++    if (!sentences_.empty()) {
++      sentences_.pop_front();
++      return !sentences_.empty() || !CheckEmpty();
+     }
+     int user_phrase_code_length = 0;
+     if (user_phrase_ && user_phrase_iter_ != user_phrase_->rend()) {
+@@ -464,47 +918,106 @@ void ScriptTranslation::PrepareCandidate() {
+     candidate_ = nullptr;
+     return;
+   }
+-  if (sentence_) {
+-    candidate_ = sentence_;
++  if (!sentences_.empty()) {
++    candidate_ = sentences_.front();
      return;
    }
 -  size_t user_phrase_code_length = 0;
@@ -2106,7 +2382,7 @@ index e220aed9..e5f24ec9 100644
    }
    candidate_ = cand;
  }
-@@ -518,13 +1021,26 @@ bool ScriptTranslation::CheckEmpty() {
+@@ -518,22 +1031,79 @@ bool ScriptTranslation::CheckEmpty() {
  template <class QueryResult>
  void ScriptTranslation::EnrollEntries(
      map<int, DictEntryList>& entries_by_end_pos,
@@ -2116,26 +2392,83 @@ index e220aed9..e5f24ec9 100644
    if (query_result) {
      for (auto& y : *query_result) {
        DictEntryList& homophones = entries_by_end_pos[y.first];
-       while (homophones.size() < translator_->max_homophones() &&
-              !y.second.exhausted()) {
+-      while (homophones.size() < translator_->max_homophones() &&
+-             !y.second.exhausted()) {
 -        homophones.push_back(y.second.Peek());
++      if (!skip_abbrev) {
++        // User-dict call site: unchanged weight-order enrollment.
++        while (homophones.size() < translator_->max_homophones() &&
++               !y.second.exhausted()) {
++          auto entry = y.second.Peek();
++          homophones.push_back(entry);
++          if (!y.second.Next())
++            break;
++        }
++        continue;
++      }
++      // Round 19 (exact-first enrollment): the weight-ordered cap let
++      // shortened readings (e.g. 大致 da-zh on span "3294") consume all
++      // max_homophones slots ahead of exact readings (打字 da-zi, the
++      // 9th entry on that span), so the exact word never entered
++      // Poet's graph at all. Scan a bounded window of candidates and
++      // enroll exact readings first (weight order within each class),
++      // up to kExactCap; shortened readings then fill at most
++      // max_homophones further slots (total <= kExactCap). Homophone-
++      // rich exact spans (sheng: 剩 is the 7th exact homophone) thus
++      // enroll fully, while shortened-heavy spans keep the old graph
++      // size. A global max_homophones raise was measured to break
++      // 脑子里全是你 (beam crowding); precision-ordered enrollment
++      // does not.
++      const size_t kExactCap = 7;
++      const size_t kScanLimit = 40;
++      vector<an<DictEntry>> exact_entries;
++      vector<an<DictEntry>> shortened_entries;
++      size_t scanned = 0;
++      while (!y.second.exhausted() && scanned < kScanLimit &&
++             homophones.size() + exact_entries.size() < kExactCap) {
 +        auto entry = y.second.Peek();
-+        // Round 18 (d1): prune abbreviation-stretched dict entries
-+        // before they enter Poet's graph. A skipped entry does NOT
-+        // consume a max_homophones slot -- keep pulling so the slot
-+        // goes to a real entry. User phrases are never skipped
-+        // (skip_abbrev is false for the user-dict call site).
-+        if (skip_abbrev &&
-+            syllabifier_->ShouldSkipDictEntry(entry, start, y.first)) {
++        ++scanned;
++        if (syllabifier_->ShouldSkipDictEntry(entry, start, y.first)) {
 +          if (!y.second.Next())
 +            break;
 +          continue;
 +        }
-+        homophones.push_back(entry);
++        auto flags = syllabifier_->ShortenedSyllableFlags(entry->code,
++                                                          start, y.first);
++        enrolled_flags_[entry.get()] = flags;
++        bool exact = true;
++        for (char f : flags) {
++          if (f) { exact = false; break; }
++        }
++        (exact ? exact_entries : shortened_entries).push_back(entry);
          if (!y.second.Next())
            break;
        }
-@@ -543,15 +1059,61 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
++      for (auto& e : exact_entries) {
++        if (homophones.size() >= kExactCap) break;
++        homophones.push_back(e);
++      }
++      size_t shortened_enrolled = 0;
++      for (auto& e : shortened_entries) {
++        if (homophones.size() >= kExactCap) break;
++        if (shortened_enrolled >= translator_->max_homophones() &&
++            homophones.size() >= translator_->max_homophones())
++          break;
++        homophones.push_back(e);
++        ++shortened_enrolled;
++      }
+     }
+   }
+ }
+ 
+-an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
+-                                             UserDictionary* user_dict) {
++vector<an<Sentence>> ScriptTranslation::MakeSentences(
++    Dictionary* dict, UserDictionary* user_dict) {
+   const int kMaxSyllablesForUserPhraseQuery = 5;
+   const auto& syllable_graph = syllabifier_->syllable_graph();
+   WordGraph graph;
+@@ -543,20 +1113,81 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
        EnrollEntries(same_start_pos,
                      user_dict->Lookup(syllable_graph,
                                        x.first,
@@ -2148,6 +2481,10 @@ index e220aed9..e5f24ec9 100644
 +    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first),
 +                  x.first, true);
    }
+-  if (auto sentence =
+-      poet_->MakeSentence(graph,
+-                          syllable_graph.interpreted_length,
+-                          translator_->GetPrecedingText(start_))) {
 +  // Round 18 (B-line, direction 1): sentence-level precision -- for
 +  // every enrolled entry, record which of its syllables are matched by
 +  // a shortened spelling (abbreviation or shortening derive rule) on
@@ -2167,20 +2504,31 @@ index e220aed9..e5f24ec9 100644
 +  for (const auto& sv : graph) {
 +    for (const auto& ev : sv.second) {
 +      for (const auto& entry : ev.second) {
++        auto cached = enrolled_flags_.find(entry.get());
 +        shortened_flags[entry.get()] =
-+            syllabifier_->ShortenedSyllableFlags(entry->code,
-+                                                 sv.first, ev.first);
++            cached != enrolled_flags_.end()
++                ? cached->second
++                : syllabifier_->ShortenedSyllableFlags(entry->code,
++                                                       sv.first, ev.first);
 +      }
 +    }
 +  }
 +  auto extension_cost = [&](const DictEntry& entry,
 +                            size_t /*start*/, size_t /*end*/,
 +                            bool is_first, bool is_last) {
++    // Round 19: per-word penalty. Octagram gives every word its own
++    // collocation score, so splitting a word （体验 -> 提+要） can
++    // outscore the word itself by stacking two collocation hits.
++    // A flat per-word cost restores the balance toward fewer, longer
++    // words. Rig sweep (device-equivalent engine): 10 keeps
++    // 脑子里全是你 at #1 while surfacing 现在打字的体验； 13 flips
++    // 脑子里全是泥 back to #1, 7 leaves 现在打字的体验 invisible.
++    const double kWordPenalty = 10.0;
 +    auto it = shortened_flags.find(&entry);
 +    if (it == shortened_flags.end())
-+      return 0.0;
++      return -kWordPenalty;
 +    const auto& flags = it->second;
-+    double cost = 0.0;
++    double cost = -kWordPenalty;
 +    for (size_t i = 0; i < flags.size(); ++i) {
 +      if (!flags[i])
 +        continue;
@@ -2191,15 +2539,25 @@ index e220aed9..e5f24ec9 100644
 +    }
 +    return cost;
 +  };
-   if (auto sentence =
-       poet_->MakeSentence(graph,
-                           syllable_graph.interpreted_length,
--                          translator_->GetPrecedingText(start_))) {
-+                          translator_->GetPrecedingText(start_),
-+                          extension_cost)) {
++  // Round 19: N-best sentence candidates (see Poet::MakeSentences).
++  // 10 deduped sentences: rig-measured to surface both residual
++  // cases （现在打字的体验 #9, 那就剩 #9) without burying phrases
++  // deeper than the expanded candidate grid already pages.
++  const size_t kSentenceCandidates = 10;
++  auto sentences = poet_->MakeSentences(
++      graph, syllable_graph.interpreted_length,
++      translator_->GetPrecedingText(start_), extension_cost,
++      kSentenceCandidates);
++  for (auto& sentence : sentences) {
      sentence->Offset(start_);
      sentence->set_syllabifier(syllabifier_);
-     return sentence;
+-    return sentence;
+   }
+-  return nullptr;
++  return sentences;
+ }
+ 
+ }  // namespace rime
 diff --git a/src/rime/gear/script_translator.h b/src/rime/gear/script_translator.h
 index a681a114..9e5703c5 100644
 --- a/src/rime/gear/script_translator.h
