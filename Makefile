@@ -18,14 +18,21 @@ endif
 
 boost-build: cocoapods
 	$(info boost build begin)
-	${MAKE} -C boost-iosx build
+	# NOTE (fork, 2026-12-03): upstream boost-iosx dropped its root Makefile
+	# (the old `make -C boost-iosx build` now fails with "No rule to make
+	# target 'build'"); it builds via scripts/build.sh. Build only the
+	# slices librimeBuild.sh links: iOS device (ios-arm64) + arm64 simulator
+	# (iossim expands to the host arch), and only the compiled libs librime
+	# needs (filesystem + regex per librime/CMakeLists, plus atomic).
+	# ICU comes from the CI step's ICU4C_RELEASE_LINK prebuilt download.
+	cd boost-iosx && bash scripts/build.sh -p=ios,iossim -l=atomic,filesystem,regex
 	mkdir -p Frameworks && \
 		cp -rf ${BOOST_FRAMEWORK_PATH}/boost_atomic.xcframework Frameworks && \
 		cp -rf ${BOOST_FRAMEWORK_PATH}/boost_filesystem.xcframework Frameworks && \
 		cp -rf ${BOOST_FRAMEWORK_PATH}/boost_regex.xcframework Frameworks
 
 boost-clean:
-	${MAKE} -C boost-iosx clean
+	rm -rf boost-iosx/frameworks boost-iosx/boost boost-iosx/frameworks.built.platforms boost-iosx/frameworks.built.libs
 
 librime-check:
 	# brew install cmake
