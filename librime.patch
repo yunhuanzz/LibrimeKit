@@ -2186,8 +2186,31 @@ index 062fb690..43d28855 100644
    time_t transaction_time_ = 0;
  };
  
+diff --git a/src/rime/gear/grammar.h b/src/rime/gear/grammar.h
+index 9d545ed7..1b98c87d 100644
+--- a/src/rime/gear/grammar.h
++++ b/src/rime/gear/grammar.h
+@@ -15,6 +15,18 @@ class Grammar : public Class<Grammar, Config*> {
+                        const string& word,
+                        bool is_rear) = 0;
+ 
++  // Step 1 (root-cause): output-only hit compression. The beam
++  // scores with raw Query() so line survival is unchanged; final
++  // sentence ranking may use QueryCompressed(), which softens
++  // extreme single-hit advantages (see octagram). Grammars
++  // without compression report compression_enabled() == false.
++  virtual double QueryCompressed(const string& context,
++                                 const string& word,
++                                 bool is_rear) {
++    return Query(context, word, is_rear);
++  }
++  virtual bool compression_enabled() const { return false; }
++
+   inline static double Evaluate(const string& context,
+                                 const string& entry_text,
+                                 double entry_weight,
 diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
-index 7cf9ce17..82e9f5ca 100644
+index 7cf9ce17..52b61fee 100644
 --- a/src/rime/gear/poet.cc
 +++ b/src/rime/gear/poet.cc
 @@ -7,6 +7,7 @@
@@ -2198,7 +2221,7 @@ index 7cf9ce17..82e9f5ca 100644
  #include <functional>
  #include <rime/candidate.h>
  #include <rime/config.h>
-@@ -109,21 +110,31 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
+@@ -109,21 +110,36 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
    return false;
  }
  
@@ -2212,6 +2235,11 @@ index 7cf9ce17..82e9f5ca 100644
 +// in deques so predecessor pointers stay stable; a state's lines are
 +// only mutated while earlier positions are being processed, before
 +// any later line can point into them.
++// Step 1 (root-cause): stays 3. Raising to 4 was measured twice
++// on the 806-case eval set: it flips 脑子里全是泥 above
++// 脑子里全是你 (the cap prunes the stronger 泥 path) and nets
++// negative. Revisit after the gram rebuild gives 全是+你 a real
++// collocation score.
 +constexpr size_t kLinesPerLastWord = 3;
 +using LineCandidates = hash_map<string, std::deque<Line>>;
  
@@ -2239,7 +2267,16 @@ index 7cf9ce17..82e9f5ca 100644
    }
    return top;
  }
-@@ -136,7 +147,7 @@ struct BeamSearch {
+@@ -133,10 +149,16 @@ using UpdateLineCandidate = function<void (const Line& candidate)>;
+ struct BeamSearch {
+   using State = LineCandidates;
+ 
++  // Step 1 (root-cause): stays 7. Widening to 10 was measured on
++  // the 806-case eval set: it fixed zero monopoly cases (those
++  // deaths are at the per-last-word cap, which stays 3 for
++  // reasons noted there) and changed no other outcome, so the
++  // wider window buys nothing but latency. The dedup rescue
++  // below is the part of the beam fix that pays.
    static constexpr int kMaxLineCandidates = 7;
  
    static void Initiate(State& initial_state) {
@@ -2248,7 +2285,7 @@ index 7cf9ce17..82e9f5ca 100644
    }
  
    static void ForEachCandidate(const State& state,
-@@ -149,21 +160,39 @@ struct BeamSearch {
+@@ -149,21 +171,39 @@ struct BeamSearch {
      }
    }
  
@@ -2294,7 +2331,7 @@ index 7cf9ce17..82e9f5ca 100644
  };
  
  struct DynamicProgramming {
-@@ -179,20 +208,31 @@ struct DynamicProgramming {
+@@ -179,20 +219,31 @@ struct DynamicProgramming {
      update(state);
    }
  
@@ -2331,7 +2368,7 @@ index 7cf9ce17..82e9f5ca 100644
    map<int, typename Strategy::State> states;
    Strategy::Initiate(states[0]);
    for (const auto& sv : graph) {
-@@ -202,7 +242,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -202,7 +253,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
      DLOG(INFO) << "start pos: " << start_pos;
      const auto& source_state = states[start_pos];
      const auto update =
@@ -2341,7 +2378,7 @@ index 7cf9ce17..82e9f5ca 100644
          (const Line& candidate) {
            for (const auto& ev : sv.second) {
              size_t end_pos = ev.first;
-@@ -216,45 +257,100 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -216,45 +268,170 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
              for (const auto& entry : entries) {
                const string& context =
                    candidate.empty() ? preceding_text : candidate.context();
@@ -2395,40 +2432,110 @@ index 7cf9ce17..82e9f5ca 100644
 +  // Round 19: deduplicate by surface text, and by component suffix
 +  // (sentences differing only in their first word -- 现在/站在/先在
 +  // variants with identical LM scores -- keep only the best).
++  // Step 1 (root-cause): suffix dedup keeps the best line per suffix,
++  // plus its runner-up when the runner-up's first word is an exact
++  // homophone of the best line's first word (identical syllable
++  // code). The failure taxonomy found cases hidden by this dedup
++  // where the target differed from the kept line only by a
++  // homophone first word （人手/忍受， 门/们...) at final-state
++  // rank 2-5. A blanket top-2-per-suffix was measured to flood
++  // the 10-sentence budget with first-word variants
++  // （现在/站在/先在...) and push distinct-suffix sentences out
++  // （现在打字的体验 fell out entirely); those variants have
++  // different syllable codes, so gating the second slot on code
++  // equality rescues the homophone victims without the flooding.
++  // The suffix slot is consumed only on acceptance, exactly as
++  // the baseline dedup did (a line dropped as a text duplicate
++  // leaves its suffix unrecorded, so a later line with the same
++  // suffix but new text can still be accepted -- e.g.
++  // 方案|通过|了 is accepted after 蛋糕|通过|了 is dropped as a
++  // text duplicate of 蛋糕|通过了）. Counting encounters instead
++  // of acceptances broke that path and hid 方案通过了 entirely.
++  struct SuffixState {
++    int accepted = 0;
++    Code first_code;
++    bool runner_up_available = false;
++  };
 +  vector<an<Sentence>> sentences;
 +  vector<string> seen_texts;
-+  vector<string> seen_suffixes;
++  hash_map<string, SuffixState> suffix_states;
 +  for (const Line* line :
 +       Strategy::TopLinesInState(found->second, compare_,
 +                                 max_sentences * 8)) {
 +    if (line->empty()) continue;
 +    string suffix_key;
++    const DictEntry* first_entry = nullptr;
 +    bool first = true;
 +    for (const auto* c : line->components()) {
 +      if (!c->entry) continue;
-+      if (first) { first = false; continue; }
++      if (first) { first = false; first_entry = c->entry; continue; }
 +      if (!suffix_key.empty()) suffix_key += "|";
 +      suffix_key += c->entry->text;
 +    }
-+    bool dup = false;
-+    for (const auto& t : seen_suffixes) {
-+      if (t == suffix_key) { dup = true; break; }
++    auto& suffix_state = suffix_states[suffix_key];
++    bool eligible = false;
++    bool is_runner_up = false;
++    if (suffix_state.accepted == 0) {
++      eligible = true;
++    } else if (suffix_state.accepted == 1 &&
++               suffix_state.runner_up_available) {
++      suffix_state.runner_up_available = false;
++      if (first_entry && first_entry->code == suffix_state.first_code) {
++        eligible = true;
++        is_runner_up = true;
++      }
 +    }
-+    if (dup) continue;
++    if (!eligible) continue;
 +    auto sentence = New<Sentence>(language_);
 +    for (const auto* c : line->components()) {
 +      if (!c->entry) continue;
 +      sentence->Extend(*c->entry, c->end_pos, c->weight);
 +    }
 +    string text = sentence->text();
++    bool dup = false;
 +    for (const auto& t : seen_texts) {
 +      if (t == text) { dup = true; break; }
 +    }
 +    if (dup) continue;
 +    seen_texts.push_back(text);
-+    seen_suffixes.push_back(suffix_key);
++    if (is_runner_up) {
++      suffix_state.accepted = 2;
++    } else {
++      suffix_state.accepted = 1;
++      if (first_entry) suffix_state.first_code = first_entry->code;
++      suffix_state.runner_up_available = true;
++    }
 +    sentences.push_back(sentence);
 +    if (sentences.size() >= max_sentences) break;
++  }
++  // Step 1 (root-cause): output-only hit compression. The beam
++  // above scored with raw grammar scores, so which sentences
++  // exist is unchanged; only their final ranking uses compressed
++  // collocation totals (Grammar::QueryCompressed). Each
++  // sentence's weight is reduced by the compression delta of its
++  // own words, recomputed with the same contexts the beam used
++  // (preceding text for the first word, last two words after
++  // that -- Line::context()), and sentences are re-sorted by the
++  // adjusted weight. In-beam compression was measured to kill
++  // correct lines mid-beam; ranking-only compression cannot.
++  if (grammar_ && grammar_->compression_enabled() && sentences.size() > 1) {
++    for (auto& sentence : sentences) {
++      const auto& words = sentence->components();
++      double delta = 0.0;
++      for (size_t i = 0; i < words.size(); ++i) {
++        string context = i == 0 ? preceding_text :
++            i == 1 ? words[0].text :
++            words[i - 2].text + words[i - 1].text;
++        bool is_rear = i + 1 == words.size();
++        delta += grammar_->Query(context, words[i].text, is_rear) -
++            grammar_->QueryCompressed(context, words[i].text, is_rear);
++      }
++      sentence->set_weight(sentence->weight() - delta);
++    }
++    std::stable_sort(sentences.begin(), sentences.end(),
++                     [](const an<Sentence>& a, const an<Sentence>& b) {
++                       return a->weight() > b->weight();
++                     });
    }
 -  return sentence;
 +  return sentences;

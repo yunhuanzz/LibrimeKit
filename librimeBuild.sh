@@ -81,6 +81,13 @@ rm -rf ${RIME_ROOT}/librime/src/rime/octagram && \
 # 1.8.5 has neither (MappedFile takes string, accessor is file_name()).
 # Minimal compat shim, upstream files only, no behavior change.
 patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/gram_db-1.8.5-compat.patch
+
+# Step 1 (root-cause): output-only hit compression in octagram
+# (Grammar::QueryCompressed; beam Query stays raw). Disabled by
+# default (grammar/collocation_scale_cap unset = 0): measured to
+# break the 脑子里全是你 anchor at every useful strength with the
+# current gram, so it ships inert until the gram rebuild.
+patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-output-compression.patch
   
 # TODO: begin 改写文件内容
 cat << "MODULE" | tee ${RIME_ROOT}/librime/src/rime/core_module.cc

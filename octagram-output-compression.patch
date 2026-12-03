@@ -1,0 +1,114 @@
+--- a/octagram.h	2026-12-03 18:34:34.666237082 +0000
++++ b/octagram.h	2026-12-03 18:34:34.682283274 +0000
+@@ -23,8 +23,16 @@
+   double Query(const string& context,
+                const string& word,
+                bool is_rear) override;
++  double QueryCompressed(const string& context,
++                         const string& word,
++                         bool is_rear) override;
++  bool compression_enabled() const override;
+ 
+  private:
++  double QueryImpl(const string& context,
++                   const string& word,
++                   bool is_rear,
++                   bool compress);
+   the<GrammarConfig> config_;
+   GramDb* db_ = nullptr;
+ };
+--- a/octagram.cc	2026-12-03 18:34:34.663811312 +0000
++++ b/octagram.cc	2026-12-03 18:34:34.680811312 +0000
+@@ -16,6 +16,12 @@
+   double non_collocation_penalty = -12;
+   double weak_collocation_penalty = -24;
+   double rear_penalty = -18;
++  // Step 1 (root-cause): soft cap on a single collocation hit's
++  // pseudo-count term, in nats. 0 (default) = uncapped, upstream
++  // behavior. Above the cap the term is compressed by
++  // collocation_scale_soft (0 = hard cap).
++  double collocation_scale_cap = 0;
++  double collocation_scale_soft = 0;
+ };
+ 
+ const ResourceType kGramDbType = {"gram_db", "", ".gram"};
+@@ -42,6 +48,10 @@
+                      &config_->weak_collocation_penalty);
+     config->GetDouble("grammar/rear_penalty",
+                      &config_->rear_penalty);
++    config->GetDouble("grammar/collocation_scale_cap",
++                      &config_->collocation_scale_cap);
++    config->GetDouble("grammar/collocation_scale_soft",
++                      &config_->collocation_scale_soft);
+   }
+   if (!language.empty()) {
+     db_ = component->GetDb(language);
+@@ -107,6 +117,23 @@
+ double Octagram::Query(const string& context,
+                        const string& word,
+                        bool is_rear) {
++  return QueryImpl(context, word, is_rear, false);
++}
++
++double Octagram::QueryCompressed(const string& context,
++                                 const string& word,
++                                 bool is_rear) {
++  return QueryImpl(context, word, is_rear, true);
++}
++
++bool Octagram::compression_enabled() const {
++  return config_->collocation_scale_cap > 0;
++}
++
++double Octagram::QueryImpl(const string& context,
++                           const string& word,
++                           bool is_rear,
++                           bool compress) {
+   if (!db_ || context.empty()) {
+     return config_->non_collocation_penalty;
+   }
+@@ -134,13 +161,37 @@
+       DLOG(INFO) << "match[" << match.length << "] = "
+                  << scale_value(match.value);
+       const int collocation_len = context_len + match_len;
+-      if (update_result(result,
+-                        scale_value(match.value) +
+-                        (collocation_len >= config_->collocation_min_length ||
+-                         matches_whole_query(context_ptr, context_query,
+-                                             match.length, word_query)
+-                         ? config_->collocation_penalty
+-                         : config_->weak_collocation_penalty))) {
++      double scale = scale_value(match.value);
++      // Step 1 (root-cause) hit compression, output ranking only:
++      // the uncapped pseudo-count term lets one hit beat a miss by
++      // ~21 nats (measured 20.83 on 现在我试一下卡不卡）, so a
++      // single missing spoken collocation sinks whole sentences.
++      // Compressing inside the beam was measured on the 806-case
++      // eval set and REJECTED at every strength tried (hard caps
++      // 10/12, soft 12x0.25, soft 12x0.5): correct paths win by
++      // their strong hits, and shrinking those hits mid-beam
++      // kills correct lines before they can rank （现在打字的体验
++      // and 脑子里全是你 broke, 现在打折对眼 surfaced). The beam
++      // therefore scores raw (compress=false); compression applies
++      // only when Poet re-ranks finished sentences
++      // (compress=true): scale' = C + (scale - C) * soft for
++      // scale > C, keeping the ordering among strong hits while
++      // shrinking their spread. The rear (EOS) term below is
++      // exempt: its margins decide final-word choices such as
++      // 你/泥.
++      if (compress && config_->collocation_scale_cap > 0 &&
++          scale > config_->collocation_scale_cap) {
++        scale = config_->collocation_scale_cap +
++            (scale - config_->collocation_scale_cap) *
++                config_->collocation_scale_soft;
++      }
++      double contribution = scale +
++          (collocation_len >= config_->collocation_min_length ||
++           matches_whole_query(context_ptr, context_query,
++                               match.length, word_query)
++           ? config_->collocation_penalty
++           : config_->weak_collocation_penalty);
++      if (update_result(result, contribution)) {
+         DLOG(INFO) << "update: " << context << "[" << context_len << "] + "
+                    << word << "[" << match_len << "] = " << result;
+       }
