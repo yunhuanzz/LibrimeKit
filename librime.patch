@@ -1306,10 +1306,43 @@ index ac44365f..9ff9d249 100644
  endif()
 +
 diff --git a/src/rime/algo/syllabifier.cc b/src/rime/algo/syllabifier.cc
-index 718d48d4..090a4d05 100644
+index 718d48d4..f343d6b9 100644
 --- a/src/rime/algo/syllabifier.cc
 +++ b/src/rime/algo/syllabifier.cc
-@@ -160,15 +160,43 @@ int Syllabifier::BuildSyllableGraph(const string &input,
+@@ -94,7 +94,31 @@ int Syllabifier::BuildSyllableGraph(const string &input,
+         while (!accessor.exhausted()) {
+           SyllableId syllable_id = accessor.syllable_id();
+           EdgeProperties props(accessor.properties());
+-          if (strict_spelling_ &&
++          // Round 20 (fork): locked-span filter. A spelling that
++          // overlaps a locked span survives only as the span's
++          // exact full-length normal (or ambiguous-normal)
++          // spelling; abbreviation/fuzzy re-parses of locked
++          // letters and edges crossing the span boundary are
++          // dropped. Compared against the spelling's own end
++          // (before trailing delimiters are consumed).
++          bool locked_out = false;
++          if (!locked_spans_.empty()) {
++            const size_t spelling_end = current_pos + m.length;
++            for (const auto& lock : locked_spans_) {
++              if (spelling_end <= lock.first ||
++                  current_pos >= lock.second)
++                continue;
++              if (!(current_pos == lock.first &&
++                    spelling_end == lock.second &&
++                    (props.type == kNormalSpelling ||
++                     props.type == kAmbiguousSpelling)))
++                locked_out = true;
++            }
++          }
++          if (locked_out) {
++            // disqualify re-parses of a locked syllable
++          }
++          else if (strict_spelling_ &&
+               matches_input &&
+               props.type != kNormalSpelling) {
+             // disqualify fuzzy spelling or abbreviation as single word
+@@ -160,15 +184,43 @@ int Syllabifier::BuildSyllableGraph(const string &input,
        // remove disqualified syllables (eg. matching abbreviated spellings)
        // when there is a path of more favored type
        SpellingType edge_type = kInvalidSpelling;
@@ -1354,6 +1387,805 @@ index 718d48d4..090a4d05 100644
            if (k->second.type < edge_type)
              edge_type = k->second.type;
            ++k;
+@@ -213,7 +265,18 @@ int Syllabifier::BuildSyllableGraph(const string &input,
+         while (!accessor.exhausted()) {
+           SyllableId syllable_id = accessor.syllable_id();
+           SpellingProperties props = accessor.properties();
+-          if (props.type < kAbbreviation) {
++          // Round 20 (fork): completions must not re-parse a
++          // locked span either.
++          bool locked_out = false;
++          for (const auto& lock : locked_spans_) {
++            if (end_pos <= lock.first || current_pos >= lock.second)
++              continue;
++            if (!(current_pos == lock.first && end_pos == lock.second &&
++                  props.type == kNormalSpelling &&
++                  m.length == code_length))
++              locked_out = true;
++          }
++          if (!locked_out && props.type < kAbbreviation) {
+             props.type = kCompletion;
+             props.credibility += kCompletionPenalty;
+             props.end_pos = end_pos;
+diff --git a/src/rime/algo/syllabifier.h b/src/rime/algo/syllabifier.h
+index 54766c0e..63ed3376 100644
+--- a/src/rime/algo/syllabifier.h
++++ b/src/rime/algo/syllabifier.h
+@@ -57,6 +57,14 @@ class Syllabifier {
+                                   Prism &prism,
+                                   SyllableGraph *graph);
+   RIME_API void EnableCorrection(Corrector* corrector);
++  // Round 20 (fork): locked input spans ([start, end) in input
++  // coordinates). A spelling overlapping a locked span survives
++  // only as the span's exact full-length normal spelling, so a
++  // user-locked syllable cannot be re-parsed into abbreviation
++  // syllables. Set per BuildSyllableGraph call by the translator.
++  void set_locked_spans(vector<std::pair<size_t, size_t>> spans) {
++    locked_spans_ = std::move(spans);
++  }
+ 
+  protected:
+   void CheckOverlappedSpellings(SyllableGraph *graph,
+@@ -67,6 +75,7 @@ class Syllabifier {
+   bool enable_completion_ = false;
+   bool strict_spelling_ = false;
+   Corrector* corrector_ = nullptr;
++  vector<std::pair<size_t, size_t>> locked_spans_;
+ };
+ 
+ }  // namespace rime
+diff --git a/src/rime/context.cc b/src/rime/context.cc
+index c3f62f29..07e5af91 100644
+--- a/src/rime/context.cc
++++ b/src/rime/context.cc
+@@ -105,6 +105,7 @@ bool Context::DeleteInput(size_t len) {
+ void Context::Clear() {
+   input_.clear();
+   caret_pos_ = 0;
++  locked_spans_.clear();
+   composition_.clear();
+   update_notifier_(this);
+ }
+@@ -261,6 +262,63 @@ void Context::set_input(const string& value) {
+   update_notifier_(this);
+ }
+ 
++void Context::AdjustLockedSpans(size_t pos, size_t count,
++                                size_t text_size) {
++  const long long delta =
++      static_cast<long long>(text_size) - static_cast<long long>(count);
++  vector<LockedSpan> kept;
++  for (auto& lock : locked_spans_) {
++    if (lock.end <= pos) {
++      kept.push_back(lock);
++    } else if (lock.start >= pos + count) {
++      lock.start = static_cast<size_t>(static_cast<long long>(lock.start) +
++                                       delta);
++      lock.end = static_cast<size_t>(static_cast<long long>(lock.end) +
++                                     delta);
++      kept.push_back(lock);
++    }
++    // Overlapping locks are dropped: the replaced text no longer
++    // carries their pin.
++  }
++  locked_spans_ = std::move(kept);
++}
++
++bool Context::ReplaceInputSpan(size_t pos, size_t count,
++                               const string& text) {
++  if (pos > input_.length() || count > input_.length() - pos)
++    return false;
++  AdjustLockedSpans(pos, count, text.length());
++  input_ = input_.substr(0, pos) + text + input_.substr(pos + count);
++  caret_pos_ = input_.length();
++  update_notifier_(this);
++  return true;
++}
++
++bool Context::LockInputSpan(size_t pos, size_t count,
++                            const string& text) {
++  if (pos > input_.length() || count > input_.length() - pos)
++    return false;
++  AdjustLockedSpans(pos, count, text.length());
++  input_ = input_.substr(0, pos) + text + input_.substr(pos + count);
++  caret_pos_ = input_.length();
++  // Record the lock before firing the update: the notifier runs
++  // Compose synchronously, and the syllabifier must already see
++  // the new lock when it rebuilds the graph.
++  locked_spans_.push_back({pos, pos + text.length(), text});
++  update_notifier_(this);
++  return true;
++}
++
++vector<std::pair<size_t, size_t>> Context::ValidLockedSpans() const {
++  vector<std::pair<size_t, size_t>> result;
++  for (const auto& lock : locked_spans_) {
++    if (lock.end <= input_.length() && lock.start < lock.end &&
++        input_.compare(lock.start, lock.end - lock.start, lock.text) == 0)
++      result.push_back({lock.start, lock.end});
++  }
++  return result;
++}
++
+ void Context::set_option(const string& name, bool value) {
+   options_[name] = value;
+   option_update_notifier_(this, name);
+diff --git a/src/rime/context.h b/src/rime/context.h
+index d624f020..07fb268f 100644
+--- a/src/rime/context.h
++++ b/src/rime/context.h
+@@ -58,6 +58,25 @@ class Context {
+   bool RefreshNonConfirmedComposition();
+ 
+   void set_input(const string& value);
++  // Round 20 (fork): replace input[pos, pos+count) with text and move
++  // the caret to the end, firing one context update. Segments ending
++  // at or before pos survive (Segmentation::Reset keeps segments up
++  // to the first differing position), so a partially selected
++  // composition keeps its selected prefix and only the remainder is
++  // re-segmented/translated. Returns false on an out-of-range span.
++  bool ReplaceInputSpan(size_t pos, size_t count, const string& text);
++  // Round 20 (fork): like ReplaceInputSpan, but additionally pins
++  // the replaced span as one exact syllable: the syllabifier only
++  // allows the full-span normal spelling there, so a locked "ba"
++  // cannot be re-parsed as abbreviation syllables b+a. Locks are
++  // validated against the current input on every use (a lock whose
++  // text no longer matches its span is ignored), so ordinary edits
++  // -- backspace into the span, retyping -- release the pin
++  // automatically. Returns false on an out-of-range span.
++  bool LockInputSpan(size_t pos, size_t count, const string& text);
++  // Currently valid locked spans as [start, end) pairs in input
++  // coordinates.
++  vector<std::pair<size_t, size_t>> ValidLockedSpans() const;
+   const string& input() const { return input_; }
+ 
+   void set_caret_pos(size_t caret_pos);
+@@ -94,9 +113,17 @@ class Context {
+  private:
+   string GetSoftCursor() const;
+   bool DeleteCandidate(function<an<Candidate>(Segment& seg)> get_candidate);
++  // Shift/drop locked spans for an input span replacement.
++  void AdjustLockedSpans(size_t pos, size_t count, size_t text_size);
+ 
+   string input_;
+   size_t caret_pos_ = 0;
++  struct LockedSpan {
++    size_t start = 0;
++    size_t end = 0;
++    string text;
++  };
++  vector<LockedSpan> locked_spans_;
+   Composition composition_;
+   CommitHistory commit_history_;
+   map<string, bool> options_;
+diff --git a/src/rime/dict/table.cc b/src/rime/dict/table.cc
+index 5d195392..c9972fad 100644
+--- a/src/rime/dict/table.cc
++++ b/src/rime/dict/table.cc
+@@ -82,6 +82,24 @@ TableAccessor::TableAccessor(const Code& index_code,
+       credibility_(credibility) {
+ }
+ 
++TableAccessor::TableAccessor(const Code& index_code,
++                             const table::Entry* entries, size_t size,
++                             double credibility)
++    : index_code_(index_code),
++      entries_(entries),
++      size_(size),
++      credibility_(credibility) {
++}
++
++TableAccessor::TableAccessor(const Code& index_code,
++                             const table::LongEntry* long_entries,
++                             size_t size, double credibility)
++    : index_code_(index_code),
++      long_entries_(long_entries),
++      size_(size),
++      credibility_(credibility) {
++}
++
+ bool TableAccessor::exhausted() const {
+   if (entries_ || long_entries_) {
+     return !(size_ - cursor_);
+@@ -595,6 +613,77 @@ TableAccessor Table::QueryPhrases(const Code& code) {
+   return query.Access(-1);
+ }
+ 
++// Round 20: helpers for memoized Query state expansions (see
++// Table::query_state_cache_ in table.h).
++static void AppendQueryU64(string* s, uint64_t v) {
++  s->append(reinterpret_cast<const char*>(&v), sizeof(v));
++}
++
++static uint64_t QueryFnv(const string& data, uint64_t seed, bool reverse) {
++  uint64_t h = seed;
++  const uint64_t kPrime = 1099511628211ULL;
++  if (reverse) {
++    for (size_t i = data.size(); i-- > 0;) {
++      h ^= static_cast<unsigned char>(data[i]);
++      h *= kPrime;
++    }
++  } else {
++    for (char c : data) {
++      h ^= static_cast<unsigned char>(c);
++      h *= kPrime;
++    }
++  }
++  return h;
++}
++
++static uint64_t QuerySplitMix(uint64_t x) {
++  x += 0x9E3779B97F4A7C15ULL;
++  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++  return x ^ (x >> 31);
++}
++
++// Hash of the graph indices at one position: everything a Query
++// state expansion reads there (syllable ids in map order, and each
++// spelling's relative end position and credibility). Two FNV-style
++// lanes over the field stream, allocation-free.
++static std::pair<uint64_t, uint64_t> QueryPositionHash(
++    const SyllableGraph& g, size_t pos) {
++  auto step = [](uint64_t h, uint64_t v, uint64_t prime) {
++    h ^= v;
++    h *= prime;
++    h ^= v >> 32;
++    h *= prime;
++    return h;
++  };
++  uint64_t h1 = 1469598103934665603ULL;
++  uint64_t h2 = 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL;
++  const uint64_t kP1 = 1099511628211ULL;
++  const uint64_t kP2 = 14029467366897019727ULL;
++  auto feed = [&](uint64_t v) {
++    h1 = step(h1, v, kP1);
++    h2 = step(h2, v, kP2);
++  };
++  auto it = g.indices.find(pos);
++  if (it == g.indices.end()) {
++    feed(0);
++  } else {
++    feed(it->second.size());
++    for (const auto& sp : it->second) {
++      feed(static_cast<uint64_t>(static_cast<int64_t>(sp.first)));
++      feed(sp.second.size());
++      for (const auto* p : sp.second) {
++        feed(static_cast<uint64_t>(static_cast<int64_t>(p->end_pos) -
++                                   static_cast<int64_t>(pos)));
++        uint64_t bits = 0;
++        std::memcpy(&bits, &p->credibility, sizeof(bits));
++        feed(bits);
++      }
++    }
++  }
++  return {QuerySplitMix(h1), QuerySplitMix(h2)};
++}
++
+ bool Table::Query(const SyllableGraph& syll_graph, size_t start_pos,
+                   TableQueryResult* result) {
+   if (!result ||
+@@ -602,39 +691,310 @@ bool Table::Query(const SyllableGraph& syll_graph, size_t start_pos,
+       start_pos >= syll_graph.interpreted_length)
+     return false;
+   result->clear();
+-  std::queue<pair<size_t, TableQuery>> q;
+-  TableQuery initial_state(index_);
+-  q.push({start_pos, initial_state});
+-  while (!q.empty()) {
+-    size_t current_pos = q.front().first;
+-    TableQuery query(q.front().second);
+-    q.pop();
+-    auto index = syll_graph.indices.find(current_pos);
+-    if (index == syll_graph.indices.end()) {
+-      continue;
++  const size_t len = syll_graph.interpreted_length;
++  // Round 20: on short inputs most states sit in the tail region
++  // whose neighborhoods change every keystroke, so memoization
++  // overhead exceeds its savings; run the original BFS there.
++  // The memoized path below produces identical results.
++  if (len < 12) {
++    std::queue<pair<size_t, TableQuery>> q;
++    TableQuery initial_state(index_);
++    q.push({start_pos, initial_state});
++    while (!q.empty()) {
++      size_t current_pos = q.front().first;
++      TableQuery query(q.front().second);
++      q.pop();
++      auto index = syll_graph.indices.find(current_pos);
++      if (index == syll_graph.indices.end()) {
++        continue;
++      }
++      if (query.level() == Code::kIndexCodeMaxLength) {
++        TableAccessor accessor(query.Access(-1));
++        if (!accessor.exhausted()) {
++          (*result)[current_pos].push_back(accessor);
++        }
++        continue;
++      }
++      for (const auto& spellings : index->second) {
++        SyllableId syll_id = spellings.first;
++        TableAccessor accessor(query.Access(syll_id));
++        for (auto props : spellings.second) {
++          size_t end_pos = props->end_pos;
++          if (!accessor.exhausted()) {
++            (*result)[end_pos].push_back(accessor);
++          }
++          if (end_pos < syll_graph.interpreted_length &&
++              query.Advance(syll_id, props->credibility)) {
++            q.push({end_pos, query});
++            query.Backdate();
++          }
++        }
++      }
++    }
++    return !result->empty();
++  }
++  // Round 20: the BFS below is memoized per state. A state is
++  // (position, code prefix); its expansion -- accessor templates
++  // grouped by relative BFS depth, end positions stored relative
++  // to the state position -- depends only on the graph indices at
++  // positions reachable within (kIndexCodeMaxLength - 1 - level)
++  // syllable steps of the position and on this table's static
++  // index. Expansions are cached under a fingerprint of exactly
++  // that neighborhood (plus a marker for whether the interpreted
++  // length can still affect child pushes), so appending a
++  // keystroke reuses every state whose neighborhood is unchanged.
++  // The depth-grouped merge reproduces the original BFS append
++  // order exactly, so the result is identical.
++  if (query_state_cache_cur_bytes_ > kQueryStateCacheGenBytes) {
++    query_state_cache_prev_ = std::move(query_state_cache_cur_);
++    query_state_cache_prev_bytes_ = query_state_cache_cur_bytes_;
++    query_state_cache_cur_.clear();
++    query_state_cache_cur_bytes_ = 0;
++  }
++  const uint64_t kB1 = 1099511628211ULL;
++  const uint64_t kB2 = 14029467366897019727ULL;
++  const uint64_t kSalt = 0x9E3779B97F4A7C15ULL;
++  vector<uint64_t> pref1(len + 1, 0), pref2(len + 1, 0);
++  vector<uint64_t> pw1(len + 1, 1), pw2(len + 1, 1);
++  for (size_t pos = 0; pos < len; ++pos) {
++    auto ph = QueryPositionHash(syll_graph, pos);
++    pref1[pos + 1] = pref1[pos] * kB1 + (ph.first + kSalt);
++    pref2[pos + 1] = pref2[pos] * kB2 + (ph.second + kSalt);
++    pw1[pos + 1] = pw1[pos] * kB1;
++    pw2[pos + 1] = pw2[pos] * kB2;
++  }
++  auto span_hash = [&](size_t a, size_t b) {
++    uint64_t r1 = pref1[b] - pref1[a] * pw1[b - a];
++    uint64_t r2 = pref2[b] - pref2[a] * pw2[b - a];
++    return std::pair<uint64_t, uint64_t>{
++        QuerySplitMix(r1 ^ (b - a)),
++        QuerySplitMix(r2 + (b - a) * 0x94D049BB133111EBULL)};
++  };
++  // reach[pos][k]: farthest position whose indices a state at pos
++  // reads within k further syllable steps (k = 0..2). max_end: the
++  // largest spelling end position among those read positions; the
++  // interpreted length can only affect the expansion through the
++  // child-push condition end_pos < len, which is settled once
++  // len > max_end.
++  const size_t kSteps = Code::kIndexCodeMaxLength - 1;  // 2
++  vector<std::array<size_t, 3>> reach(len + 1), max_end(len + 1);
++  for (size_t pos = 0; pos <= len; ++pos) {
++    size_t own_max_end = pos;
++    auto it = syll_graph.indices.find(pos);
++    if (it != syll_graph.indices.end()) {
++      for (const auto& sp : it->second)
++        for (const auto* p : sp.second)
++          own_max_end = (std::max)(own_max_end, p->end_pos);
+     }
+-    if (query.level() == Code::kIndexCodeMaxLength) {
+-      TableAccessor accessor(query.Access(-1));
+-      if (!accessor.exhausted()) {
+-        (*result)[current_pos].push_back(accessor);
++    reach[pos][0] = pos;
++    max_end[pos][0] = own_max_end;
++  }
++  for (size_t k = 1; k <= kSteps; ++k) {
++    for (size_t pos = 0; pos <= len; ++pos) {
++      size_t r = pos;
++      size_t me = max_end[pos][0];
++      auto it = syll_graph.indices.find(pos);
++      if (it != syll_graph.indices.end()) {
++        for (const auto& sp : it->second) {
++          for (const auto* p : sp.second) {
++            if (p->end_pos <= len) {
++              r = (std::max)(r, reach[p->end_pos][k - 1]);
++              me = (std::max)(me, max_end[p->end_pos][k - 1]);
++            }
++          }
++        }
+       }
+-      continue;
++      reach[pos][k] = r;
++      max_end[pos][k] = me;
+     }
+-    for (const auto& spellings : index->second) {
+-      SyllableId syll_id = spellings.first;
+-      TableAccessor accessor(query.Access(syll_id));
+-      for (auto props : spellings.second) {
+-        size_t end_pos = props->end_pos;
+-        if (!accessor.exhausted()) {
+-          (*result)[end_pos].push_back(accessor);
++  }
++  auto make_template = [](const TableAccessor& accessor) {
++    QueryAccessorTemplate t;
++    const Code& code = accessor.index_code();
++    t.code_len = static_cast<uint8_t>(code.size());
++    for (size_t i = 0; i < code.size() && i < 3; ++i)
++      t.code[i] = code[i];
++    t.is_long = accessor.long_entries_data() != nullptr;
++    t.entries = t.is_long
++                    ? static_cast<const void*>(accessor.long_entries_data())
++                    : static_cast<const void*>(accessor.entries_data());
++    t.size = static_cast<uint32_t>(accessor.entries_size());
++    return t;
++  };
++  // Index navigation memo: Access(code, syll_id) and Advance
++  // success depend only on the static table index.
++  // Index navigation is done directly per state miss: memoizing
++  // Access/Advance outcomes by (code, syllable) was measured to
++  // hurt at every cache size tried -- T9 code diversity gives a
++  // low hit rate, and memo bookkeeping costs more than the index
++  // binary searches it replaces.
++  auto nav_lookup = [&](const int32_t* code, uint8_t code_len,
++                        SyllableId syll_id) {
++    QueryNavEntry entry;
++    TableQuery q(index_);
++    bool ok = true;
++    for (size_t i = 0; i < code_len; ++i)
++      ok = q.Advance(code[i], 0.0) && ok;
++    if (ok) {
++      TableAccessor accessor(q.Access(syll_id));
++      QueryAccessorTemplate t = make_template(accessor);
++      entry.entries = t.entries;
++      entry.size = t.size;
++      entry.is_long = t.is_long;
++      entry.walk_ok =
++          code_len < Code::kIndexCodeMaxLength && q.Advance(syll_id, 0.0);
++    }
++    return entry;
++  };
++  // Expansions are returned by reference into the cache maps;
++  // unordered_map node references stay valid across insertions,
++  // rehashes, and node-handle promotion, and generations rotate
++  // only at Query entry, so references held across recursive calls
++  // are safe.
++  auto make_key = [&](size_t pos, const int32_t* code, uint8_t code_len) {
++    QueryStateKey key;
++    key.level = code_len;
++    for (size_t i = 0; i < 3; ++i)
++      key.code[i] = i < code_len
++                        ? static_cast<uint32_t>(code[i])
++                        : ~static_cast<uint32_t>(0);
++    if (code_len < Code::kIndexCodeMaxLength) {
++      const size_t steps = kSteps - code_len;
++      const size_t span_end = (std::min)(reach[pos][steps] + 1, len);
++      auto sh = span_hash(pos, span_end);
++      key.h1 = sh.first;
++      key.h2 = sh.second;
++      key.span_rel = static_cast<uint32_t>(span_end - pos);
++      key.cap_rel = static_cast<uint32_t>(
++          (std::min)(len, max_end[pos][steps] + 1) - pos);
++    }
++    return key;
++  };
++  auto expansion_bytes = [](const QueryStateExpansion& e) {
++    return 128 + e.direct.size() * sizeof(QueryContribution) +
++           e.children.size() * sizeof(QueryStateExpansion::Child);
++  };
++  auto cache_find = [&](const QueryStateKey& key, bool promote)
++      -> const QueryStateExpansion* {
++    auto it = query_state_cache_cur_.find(key);
++    if (it != query_state_cache_cur_.end())
++      return &it->second;
++    auto pit = query_state_cache_prev_.find(key);
++    if (pit == query_state_cache_prev_.end())
++      return nullptr;
++    if (!promote)
++      return &pit->second;
++    // Promote into the current generation (node-handle move).
++    auto node = query_state_cache_prev_.extract(pit);
++    const QueryStateExpansion* ptr = &node.mapped();
++    const size_t bytes = expansion_bytes(*ptr);
++    query_state_cache_cur_bytes_ += bytes;
++    query_state_cache_prev_bytes_ -=
++        (std::min)(query_state_cache_prev_bytes_, bytes);
++    query_state_cache_cur_.insert(std::move(node));
++    return ptr;
++  };
++  std::function<const QueryStateExpansion&(size_t, const int32_t*, uint8_t)>
++      expand;
++  expand = [&](size_t pos, const int32_t* code,
++               uint8_t code_len) -> const QueryStateExpansion& {
++    const QueryStateKey key = make_key(pos, code, code_len);
++    if (const QueryStateExpansion* cached = cache_find(key, true))
++      return *cached;
++    QueryStateExpansion exp;
++    if (code_len == Code::kIndexCodeMaxLength) {
++      const QueryNavEntry nav = nav_lookup(code, code_len, -1);
++      if (nav.size > 0) {
++        QueryAccessorTemplate t;
++        t.code_len = code_len;
++        for (size_t i = 0; i < 3; ++i)
++          t.code[i] = code[i];
++        t.entries = nav.entries;
++        t.size = nav.size;
++        t.is_long = nav.is_long;
++        exp.direct.push_back({0, t});
++      }
++    } else {
++      auto index_it = syll_graph.indices.find(pos);
++      if (index_it != syll_graph.indices.end()) {
++        for (const auto& spellings : index_it->second) {
++          SyllableId syll_id = spellings.first;
++          const QueryNavEntry nav = nav_lookup(code, code_len, syll_id);
++          for (auto props : spellings.second) {
++            size_t end_pos = props->end_pos;
++            if (nav.size > 0) {
++              QueryAccessorTemplate t;
++              t.code_len = static_cast<uint8_t>(code_len + 1);
++              for (size_t i = 0; i < code_len; ++i)
++                t.code[i] = code[i];
++              t.code[code_len] = syll_id;
++              t.entries = nav.entries;
++              t.size = nav.size;
++              t.is_long = nav.is_long;
++              exp.direct.push_back({end_pos - pos, t});
++            }
++            if (end_pos < len && nav.walk_ok) {
++              int32_t child_code[3] = {0, 0, 0};
++              for (size_t i = 0; i < code_len; ++i)
++                child_code[i] = code[i];
++              child_code[code_len] = syll_id;
++              const uint8_t child_len =
++                  static_cast<uint8_t>(code_len + 1);
++              expand(end_pos, child_code, child_len);
++              exp.children.push_back(
++                  {end_pos - pos, props->credibility,
++                   make_key(end_pos, child_code, child_len)});
++            }
++          }
+         }
+-        if (end_pos < syll_graph.interpreted_length &&
+-            query.Advance(syll_id, props->credibility)) {
+-          q.push({end_pos, query});
+-          query.Backdate();
++      }
++    }
++    query_state_cache_cur_bytes_ += expansion_bytes(exp);
++    return query_state_cache_cur_.emplace(key, std::move(exp))
++        .first->second;
++  };
++  const int32_t root_code[3] = {0, 0, 0};
++  expand(start_pos, root_code, 0);
++  // Assemble the result by walking the state tree in BFS order:
++  // states level by level, each state's direct contributions in
++  // stored order, credibility folded along the path exactly as
++  // the original BFS accumulated it. No inserts happen during the
++  // walk, so expansion references stay valid.
++  struct WalkState {
++    const QueryStateExpansion* expansion;
++    size_t pos;
++    double cred;
++  };
++  std::vector<WalkState> level_states{
++      {cache_find(make_key(start_pos, root_code, 0), false), start_pos,
++       0.0}};
++  while (!level_states.empty()) {
++    std::vector<WalkState> next_states;
++    for (const auto& state : level_states) {
++      if (!state.expansion)
++        continue;
++      for (const auto& item : state.expansion->direct) {
++        const auto& t = item.accessor;
++        Code code;
++        for (size_t i = 0; i < t.code_len; ++i)
++          code.push_back(t.code[i]);
++        if (t.is_long) {
++          (*result)[state.pos + item.rel_end].emplace_back(
++              code, static_cast<const table::LongEntry*>(t.entries),
++              t.size, state.cred);
++        } else {
++          (*result)[state.pos + item.rel_end].emplace_back(
++              code, static_cast<const table::Entry*>(t.entries), t.size,
++              state.cred);
+         }
+       }
++      for (const auto& child : state.expansion->children) {
++        next_states.push_back({cache_find(child.key, false),
++                               state.pos + child.rel_offset,
++                               state.cred + child.cred});
++      }
+     }
++    level_states = std::move(next_states);
+   }
+   return !result->empty();
+ }
+diff --git a/src/rime/dict/table.h b/src/rime/dict/table.h
+index 3c14bddd..be20b78b 100644
+--- a/src/rime/dict/table.h
++++ b/src/rime/dict/table.h
+@@ -9,6 +9,7 @@
+ #define RIME_TABLE_H_
+ 
+ #include <cstring>
++#include <unordered_map>
+ #include <darts.h>
+ #include <rime/common.h>
+ #include <rime/dict/mapped_file.h>
+@@ -107,6 +108,13 @@ class TableAccessor {
+                 double credibility = 0.0);
+   TableAccessor(const Code& index_code, const table::TailIndex* code_map,
+                 double credibility = 0.0);
++  // Round 20: rebuild an accessor from a cached template (raw entry
++  // array + credibility) without re-walking the index.
++  TableAccessor(const Code& index_code, const table::Entry* entries,
++                size_t size, double credibility);
++  TableAccessor(const Code& index_code,
++                const table::LongEntry* long_entries, size_t size,
++                double credibility);
+ 
+   RIME_API bool Next();
+ 
+@@ -117,6 +125,12 @@ class TableAccessor {
+   const Code& index_code() const { return index_code_; }
+   Code code() const;
+   double credibility() const { return credibility_; }
++  // Round 20: raw entry array access for cached Query templates.
++  const table::Entry* entries_data() const { return entries_; }
++  const table::LongEntry* long_entries_data() const {
++    return long_entries_;
++  }
++  size_t entries_size() const { return size_; }
+ 
+  private:
+   Code index_code_;
+@@ -184,6 +198,98 @@ class Table : public MappedFile {
+ 
+   the<StringTable> string_table_;
+   the<StringTableBuilder> string_table_builder_;
++
++  // Round 20: memoized Query() BFS state expansions. A state
++  // (position, code prefix) expands into accessor templates
++  // grouped by relative BFS depth; the expansion depends
++  // only on the syllable-graph indices within a bounded neighborhood
++  // of the position (at most kIndexCodeMaxLength syllables forward)
++  // and this table's static index, so it is cached under a
++  // fingerprint of exactly those inputs and reused across
++  // keystrokes. The cache key needs no credibility: a
++  // contribution's credibility is its state's accumulated
++  // credibility, which the result walk folds along the path in
++  // the same order the BFS accumulated it. The Query result is
++  // identical to the uncached
++  // BFS. The table content is immutable while loaded; the cache is
++  // only touched from Query(), which librime calls from its single
++  // engine thread.
++  struct QueryAccessorTemplate {
++    int32_t code[3] = {0, 0, 0};
++    uint8_t code_len = 0;
++    const void* entries = nullptr;
++    uint32_t size = 0;
++    bool is_long = false;
++  };
++  struct QueryContribution {
++    size_t rel_end = 0;
++    QueryAccessorTemplate accessor;
++  };
++  struct QueryStateKey {
++    uint64_t h1 = 0;
++    uint64_t h2 = 0;
++    uint32_t code[3] = {0, 0, 0};
++    uint32_t span_rel = 0;
++    uint32_t cap_rel = 0;
++    uint8_t level = 0;
++    bool operator==(const QueryStateKey& o) const {
++      return h1 == o.h1 && h2 == o.h2 && code[0] == o.code[0] &&
++             code[1] == o.code[1] && code[2] == o.code[2] &&
++             span_rel == o.span_rel && cap_rel == o.cap_rel &&
++             level == o.level;
++    }
++  };
++  struct QueryStateKeyHash {
++    size_t operator()(const QueryStateKey& k) const {
++      uint64_t x = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL) ^
++                   (static_cast<uint64_t>(k.code[0]) << 32) ^ k.code[1] ^
++                   (static_cast<uint64_t>(k.code[2]) << 16) ^
++                   (static_cast<uint64_t>(k.span_rel) << 8) ^ k.cap_rel ^
++                   k.level;
++      x ^= x >> 33;
++      x *= 0xff51afd7ed558ccdULL;
++      x ^= x >> 33;
++      return static_cast<size_t>(x);
++    }
++  };
++  // A cached state stores only its direct contributions plus
++  // child-state references; Query assembles the result by walking
++  // the state tree in BFS order, folding credibility along the
++  // path in the same order the original BFS accumulated it.
++  // Direct-only storage keeps cache memory roughly a third of
++  // merged subtree expansions.
++  struct QueryStateExpansion {
++    vector<QueryContribution> direct;
++    struct Child {
++      size_t rel_offset = 0;
++      double cred = 0.0;
++      QueryStateKey key;
++    };
++    vector<Child> children;
++  };
++  // Two generations bound memory: inserts go to the current map,
++  // hits in the previous map are promoted, and rotation at Query
++  // entry drops the older generation. Total cache memory stays
++  // within roughly 2 * kQueryStateCacheGenBytes.
++  static const size_t kQueryStateCacheGenBytes = 24 << 20;
++  mutable std::unordered_map<QueryStateKey, QueryStateExpansion,
++                             QueryStateKeyHash>
++      query_state_cache_cur_;
++  mutable std::unordered_map<QueryStateKey, QueryStateExpansion,
++                             QueryStateKeyHash>
++      query_state_cache_prev_;
++  mutable size_t query_state_cache_cur_bytes_ = 0;
++  mutable size_t query_state_cache_prev_bytes_ = 0;
++
++  // Round 20: result of one index-navigation step (Access +
++  // Advance outcome) for a Query state expansion.
++  struct QueryNavEntry {
++    const void* entries = nullptr;
++    uint32_t size = 0;
++    bool is_long = false;
++    bool walk_ok = false;
++  };
++
+ };
+ 
+ }  // namespace rime
+diff --git a/src/rime/dict/user_dictionary.cc b/src/rime/dict/user_dictionary.cc
+index 438941dd..f72723f7 100644
+--- a/src/rime/dict/user_dictionary.cc
++++ b/src/rime/dict/user_dictionary.cc
+@@ -379,6 +379,7 @@ bool UserDictionary::UpdateEntry(const DictEntry& entry, int commits,
+     v.dee = algo::formula_d(0.0, (double)tick_, v.dee, (double)v.tick);
+   }
+   v.tick = tick_;
++  ++version_;  // Round 20: contents changed (see version())
+   return db_->Update(key, v.Pack());
+ }
+ 
+@@ -427,6 +428,7 @@ bool UserDictionary::RevertRecentTransaction() {
+     return false;
+   if (time(NULL) - transaction_time_ > 3/*seconds*/)
+     return false;
++  ++version_;  // Round 20: reverting changes contents (see version())
+   return db->AbortTransaction();
+ }
+ 
+diff --git a/src/rime/dict/user_dictionary.h b/src/rime/dict/user_dictionary.h
+index 062fb690..43d28855 100644
+--- a/src/rime/dict/user_dictionary.h
++++ b/src/rime/dict/user_dictionary.h
+@@ -80,6 +80,13 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
+ 
+   const string& name() const { return name_; }
+   TickCount tick() const { return tick_; }
++  // Round 20 (fork): monotonic counter bumped on every mutation
++  // (UpdateEntry, transaction revert). Lets consumers cache lookup
++  // results keyed by (version, tick) and know exactly when the
++  // dictionary contents changed. tick alone is not enough: dee-only
++  // updates (commits == 0) and deletions change weights without
++  // advancing the tick.
++  uint64_t version() const { return version_; }
+ 
+   static an<DictEntry> CreateDictEntry(const string& key,
+                                        const string& value,
+@@ -101,6 +108,7 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
+   an<Table> table_;
+   an<Prism> prism_;
+   TickCount tick_ = 0;
++  uint64_t version_ = 0;
+   time_t transaction_time_ = 0;
+ };
+ 
 diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
 index 7cf9ce17..82e9f5ca 100644
 --- a/src/rime/gear/poet.cc
@@ -1687,14 +2519,16 @@ index c9cc822e..ce3c2430 100644
    const Language* language_;
    the<Grammar> grammar_;
 diff --git a/src/rime/gear/script_translator.cc b/src/rime/gear/script_translator.cc
-index e220aed9..f8203c45 100644
+index e220aed9..988f2d49 100644
 --- a/src/rime/gear/script_translator.cc
 +++ b/src/rime/gear/script_translator.cc
-@@ -7,10 +7,13 @@
+@@ -7,10 +7,15 @@
  // 2011-07-10 GONG Chen <chen.sst@gmail.com>
  //
  #include <algorithm>
++#include <cstring>
 +#include <deque>
++#include <set>
  #include <stack>
  #include <cmath>
 +#include <utf8.h>
@@ -1704,7 +2538,7 @@ index e220aed9..f8203c45 100644
  #include <rime/composition.h>
  #include <rime/candidate.h>
  #include <rime/config.h>
-@@ -43,6 +46,28 @@ struct SyllabifyTask {
+@@ -43,6 +48,193 @@ struct SyllabifyTask {
    function<void (SyllabifyTask* task, size_t depth)> pop;
  };
  
@@ -1730,10 +2564,175 @@ index e220aed9..f8203c45 100644
 +const double kSentenceEdgeShortenedPenalty = 4.0;
 +const double kQualityPenaltyPerShortened = 0.6931471805599453;  // log(2)
 +
++// Round 20: enrollment-cache fingerprint helpers (see
++// ScriptTranslator::EnrollCacheBucket). The enrolled bucket for a
++// span [start, end) is a pure function of: the syllable-graph
++// subgraph with sources in [start, end) (dict lookup paths and the
++// enrollment skip/flag checks stay inside the span), the subgraph
++// reachable within the user-phrase depth limit from start (user
++// lookup paths), the input text of the span, and the user
++// dictionary state. Serializing exactly those inputs makes cache
++// hits safe: equal key, equal bucket.
++void AppendU64(string* key, uint64_t v) {
++  key->append(reinterpret_cast<const char*>(&v), sizeof(v));
++}
++
++void AppendEdgeProps(string* key, const EdgeProperties& p) {
++  AppendU64(key, p.end_pos);
++  AppendU64(key, static_cast<uint64_t>(p.type));
++  AppendU64(key, p.is_correction ? 1 : 0);
++  uint64_t bits = 0;
++  std::memcpy(&bits, &p.credibility, sizeof(bits));
++  AppendU64(key, bits);
++  AppendU64(key, p.tips.size());
++  key->append(p.tips);
++}
++
++void AppendGraphPosition(string* key, const SyllableGraph& g, size_t pos) {
++  auto vit = g.vertices.find(pos);
++  AppendU64(key, vit == g.vertices.end()
++                     ? ~static_cast<uint64_t>(0)
++                     : static_cast<uint64_t>(vit->second));
++  auto iit = g.indices.find(pos);
++  if (iit == g.indices.end()) {
++    AppendU64(key, 0);
++  } else {
++    AppendU64(key, iit->second.size());
++    for (const auto& sp : iit->second) {
++      AppendU64(key, static_cast<uint64_t>(
++                         static_cast<int64_t>(sp.first)));
++      AppendU64(key, sp.second.size());
++      for (const auto* props : sp.second)
++        AppendEdgeProps(key, *props);
++    }
++  }
++  auto eit = g.edges.find(pos);
++  if (eit == g.edges.end()) {
++    AppendU64(key, 0);
++  } else {
++    AppendU64(key, eit->second.size());
++    for (const auto& ev : eit->second) {
++      AppendU64(key, ev.first);
++      AppendU64(key, ev.second.size());
++      for (const auto& sp : ev.second) {
++        AppendU64(key, static_cast<uint64_t>(
++                           static_cast<int64_t>(sp.first)));
++        AppendEdgeProps(key, sp.second);
++      }
++    }
++  }
++}
++
++// 128-bit span fingerprinting for the enrollment cache. Each graph
++// position is serialized once per MakeSentences call and hashed
++// (two FNV-1a lanes, forward and reverse byte order); span hashes
++// are rolling combines of the position hashes, so a key costs O(1)
++// after an O(positions) prepass. The enrolled bucket for [x, y)
++// depends only on subgraph positions [x, y), the vertex type at y,
++// and the input bytes of the span (dict paths, extra-code matching,
++// user paths to y, and the enrollment skip/flag checks all stay
++// inside the span), all of which the span hash covers.
++uint64_t Fnv1a(const string& data, uint64_t seed, bool reverse) {
++  uint64_t h = seed;
++  const uint64_t kPrime = 1099511628211ULL;
++  if (reverse) {
++    for (size_t i = data.size(); i-- > 0;) {
++      h ^= static_cast<unsigned char>(data[i]);
++      h *= kPrime;
++    }
++  } else {
++    for (char c : data) {
++      h ^= static_cast<unsigned char>(c);
++      h *= kPrime;
++    }
++  }
++  return h;
++}
++
++uint64_t SplitMix64(uint64_t x) {
++  x += 0x9E3779B97F4A7C15ULL;
++  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++  return x ^ (x >> 31);
++}
++
++class SpanHasher {
++ public:
++  SpanHasher(const SyllableGraph& g, const string& input)
++      : graph_(g) {
++    const size_t n = g.interpreted_length;
++    pref1_.assign(n + 1, 0);
++    pref2_.assign(n + 1, 0);
++    pow1_.assign(n + 1, 1);
++    pow2_.assign(n + 1, 1);
++    for (size_t pos = 0; pos < n; ++pos) {
++      string chunk;
++      AppendGraphPosition(&chunk, g, pos);
++      AppendU64(&chunk, pos < input.size()
++                            ? static_cast<unsigned char>(input[pos])
++                            : 0);
++      uint64_t h1 = Fnv1a(chunk, 1469598103934665603ULL, false);
++      uint64_t h2 = Fnv1a(chunk, 1469598103934665603ULL, true);
++      pref1_[pos + 1] = pref1_[pos] * kBase1 + (h1 + kSalt);
++      pref2_[pos + 1] = pref2_[pos] * kBase2 + (h2 + kSalt);
++      pow1_[pos + 1] = pow1_[pos] * kBase1;
++      pow2_[pos + 1] = pow2_[pos] * kBase2;
++    }
++  }
++
++  std::pair<uint64_t, uint64_t> SpanHash(size_t start, size_t end) const {
++    uint64_t r1 = pref1_[end] - pref1_[start] * pow1_[end - start];
++    uint64_t r2 = pref2_[end] - pref2_[start] * pow2_[end - start];
++    auto vit = graph_.vertices.find(end);
++    uint64_t vtype = vit == graph_.vertices.end()
++                         ? ~static_cast<uint64_t>(0)
++                         : static_cast<uint64_t>(vit->second);
++    uint64_t h1 = SplitMix64(r1 ^ (vtype + 0x9E3779B97F4A7C15ULL) ^
++                             (end - start));
++    uint64_t h2 = SplitMix64(r2 + (vtype * 0xBF58476D1CE4E5B9ULL) +
++                             (end - start) * 0x94D049BB133111EBULL);
++    return {h1, h2};
++  }
++
++ private:
++  static const uint64_t kBase1 = 1099511628211ULL;
++  static const uint64_t kBase2 = 14029467366897019727ULL;
++  static const uint64_t kSalt = 0x9E3779B97F4A7C15ULL;
++  const SyllableGraph& graph_;
++  vector<uint64_t> pref1_, pref2_, pow1_, pow2_;
++};
++
++// All end positions reachable from `start` through the syllable
++// graph: the only spans a lookup from `start` can return buckets
++// for.
++std::set<size_t> ReachableEnds(const SyllableGraph& g, size_t start) {
++  std::set<size_t> ends;
++  std::set<size_t> seen{start};
++  std::vector<size_t> stack{start};
++  while (!stack.empty()) {
++    size_t pos = stack.back();
++    stack.pop_back();
++    auto iit = g.indices.find(pos);
++    if (iit == g.indices.end())
++      continue;
++    for (const auto& sp : iit->second) {
++      for (const auto* props : sp.second) {
++        size_t e = props->end_pos;
++        if (e > pos) {
++          ends.insert(e);
++          if (seen.insert(e).second)
++            stack.push_back(e);
++        }
++      }
++    }
++  }
++  return ends;
++}
++
  static bool syllabify_dfs(SyllabifyTask* task,
                            size_t depth, size_t current_pos) {
    if (depth == task->code.size()) {
-@@ -90,6 +115,32 @@ class ScriptSyllabifier : public PhraseSyllabifier {
+@@ -90,8 +282,35 @@ class ScriptSyllabifier : public PhraseSyllabifier {
    string GetPreeditString(const Phrase& cand) const;
    string GetOriginalSpelling(const Phrase& cand) const;
    bool IsCandidateCorrection(const Phrase& cand) const;
@@ -1765,21 +2764,25 @@ index e220aed9..f8203c45 100644
 +                           size_t start, size_t end) const;
  
    const SyllableGraph& syllable_graph() const { return syllable_graph_; }
++  const string& input() const { return input_; }
  
-@@ -126,8 +177,10 @@ class ScriptTranslation : public Translation {
+  protected:
+   ScriptTranslator* translator_;
+@@ -126,8 +345,11 @@ class ScriptTranslation : public Translation {
    void PrepareCandidate();
    template <class QueryResult>
    void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
 -                     const an<QueryResult>& query_result);
 -  an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
 +                     const an<QueryResult>& query_result,
-+                     size_t start, bool skip_abbrev);
++                     size_t start, bool skip_abbrev,
++                     const std::set<size_t>* only_ends = nullptr);
 +  vector<an<Sentence>> MakeSentences(Dictionary* dict,
 +                                     UserDictionary* user_dict);
  
    ScriptTranslator* translator_;
    Poet* poet_;
-@@ -136,7 +189,14 @@ class ScriptTranslation : public Translation {
+@@ -136,7 +358,14 @@ class ScriptTranslation : public Translation {
  
    an<DictEntryCollector> phrase_;
    an<UserDictEntryCollector> user_phrase_;
@@ -1795,7 +2798,7 @@ index e220aed9..f8203c45 100644
  
    an<Phrase> candidate_ = nullptr;
  
-@@ -245,9 +305,88 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
+@@ -245,9 +474,108 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
      }
    }
    user_dict_->UpdateEntry(commit_entry, 1);
@@ -1869,11 +2872,15 @@ index e220aed9..f8203c45 100644
 +    ++records_used;
 +  }
 +  // only learn phrases spanning at least two commits; a single commit is
-+  // already memorized as its own entry above. Cap the length like
-+  // TableTranslator (max_phrase_length_ defaults to 5).
++  // already memorized as its own entry above. Length cap: TableTranslator
++  // defaults to 5, but that blocks whole-sentence learning when the
++  // keyboard assembles a sentence across two commits (prefix candidate
++  // flow: 现在 + 我试一下卡不卡 = 9 chars never learned, rig round 20).
++  // 12 covers assembled sentences while still bounding accidental
++  // concatenations; the history walk already stops at raw/punct breaks.
 +  size_t phrase_length = phrase.empty() ? 0 : utf8::unchecked::distance(
 +      phrase.c_str(), phrase.c_str() + phrase.length());
-+  if (records_used < 2 || phrase_length < 2 || phrase_length > 5)
++  if (records_used < 2 || phrase_length < 2 || phrase_length > 12)
 +    return;
 +  DictEntry entry;
 +  entry.text = phrase;
@@ -1881,10 +2888,47 @@ index e220aed9..f8203c45 100644
 +  user_dict_->UpdateEntry(entry, 1);
 +}
 +
++// Round 20: enrollment cache (see script_translator.h).
++const ScriptTranslator::EnrollCacheBucket*
++ScriptTranslator::EnrollCacheLookup(const string& key) {
++  auto it = enroll_cache_.find(key);
++  if (it == enroll_cache_.end())
++    return nullptr;
++  return &it->second;
++}
++
++void ScriptTranslator::EnrollCacheStore(const string& key,
++                                        EnrollCacheBucket bucket) {
++  if (enroll_cache_.size() >= kEnrollCacheMaxEntries)
++    enroll_cache_.clear();
++  enroll_cache_[key] = std::move(bucket);
++}
++
  // ScriptSyllabifier implementation
  
  Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
-@@ -316,6 +455,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
+@@ -273,6 +601,20 @@ Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
+ }
+ 
+ size_t ScriptSyllabifier::BuildSyllableGraph(Prism& prism) {
++  // Round 20 (fork): hand the context's locked spans to the
++  // syllabifier, converted from full-input coordinates to this
++  // segment's local coordinates. Locks outside the segment (e.g.
++  // in an already-selected prefix) do not constrain this graph.
++  vector<std::pair<size_t, size_t>> local_locks;
++  if (translator_ && translator_->engine()) {
++    for (const auto& lock :
++         translator_->engine()->context()->ValidLockedSpans()) {
++      if (lock.first >= start_ &&
++          lock.second <= start_ + input_.length())
++        local_locks.push_back({lock.first - start_, lock.second - start_});
++    }
++  }
++  syllabifier_.set_locked_spans(std::move(local_locks));
+   return (size_t)syllabifier_.BuildSyllableGraph(input_,
+                                                  prism,
+                                                  &syllable_graph_);
+@@ -316,6 +658,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
    return false;
  }
  
@@ -2171,7 +3215,7 @@ index e220aed9..f8203c45 100644
  string ScriptSyllabifier::GetPreeditString(const Phrase& cand) const {
    const auto& delimiters = translator_->delimiters();
    std::stack<size_t> lengths;
-@@ -368,14 +787,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+@@ -368,14 +990,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
    if (!phrase_ && !user_phrase_)
      return false;
    // make sentences when there is no exact-matching phrase candidate
@@ -2224,7 +3268,7 @@ index e220aed9..f8203c45 100644
    }
  
    if (phrase_)
-@@ -391,9 +845,9 @@ bool ScriptTranslation::Next() {
+@@ -391,9 +1048,9 @@ bool ScriptTranslation::Next() {
      is_correction = false;
      if (exhausted())
        return false;
@@ -2237,7 +3281,7 @@ index e220aed9..f8203c45 100644
      }
      int user_phrase_code_length = 0;
      if (user_phrase_ && user_phrase_iter_ != user_phrase_->rend()) {
-@@ -464,47 +918,106 @@ void ScriptTranslation::PrepareCandidate() {
+@@ -464,47 +1121,106 @@ void ScriptTranslation::PrepareCandidate() {
      candidate_ = nullptr;
      return;
    }
@@ -2382,15 +3426,22 @@ index e220aed9..f8203c45 100644
    }
    candidate_ = cand;
  }
-@@ -518,22 +1031,79 @@ bool ScriptTranslation::CheckEmpty() {
+@@ -518,45 +1234,242 @@ bool ScriptTranslation::CheckEmpty() {
  template <class QueryResult>
  void ScriptTranslation::EnrollEntries(
      map<int, DictEntryList>& entries_by_end_pos,
 -    const an<QueryResult>& query_result) {
 +    const an<QueryResult>& query_result,
-+    size_t start, bool skip_abbrev) {
++    size_t start, bool skip_abbrev,
++    const std::set<size_t>* only_ends) {
    if (query_result) {
      for (auto& y : *query_result) {
++      // Round 20: enrollment is independent per end position (scan
++      // window and caps are per bucket), so ends served from the
++      // enrollment cache can be skipped here safely.
++      if (only_ends &&
++          !only_ends->count(static_cast<size_t>(y.first)))
++        continue;
        DictEntryList& homophones = entries_by_end_pos[y.first];
 -      while (homophones.size() < translator_->max_homophones() &&
 -             !y.second.exhausted()) {
@@ -2420,7 +3471,12 @@ index e220aed9..f8203c45 100644
 +      // 脑子里全是你 (beam crowding); precision-ordered enrollment
 +      // does not.
 +      const size_t kExactCap = 7;
-+      const size_t kScanLimit = 40;
++      // Round 20: scan window 40 -> 22 (exact cap stays 7). Rig
++      // sweep: 20 admits a stretched sentence （现在发展 at #7 on
++      // 94269243294) because exact entries past the window no longer
++      // fill the cap; 22 keeps every gate and only churns tail
++      // candidates; 30 is output-identical to 40 on the battery.
++      const size_t kScanLimit = 22;
 +      vector<an<DictEntry>> exact_entries;
 +      vector<an<DictEntry>> shortened_entries;
 +      size_t scanned = 0;
@@ -2468,23 +3524,91 @@ index e220aed9..f8203c45 100644
    const int kMaxSyllablesForUserPhraseQuery = 5;
    const auto& syllable_graph = syllabifier_->syllable_graph();
    WordGraph graph;
-@@ -543,20 +1113,81 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
++  // Round 20: incremental enrollment cache. Enrollment is
++  // independent per (start, end) bucket -- scan window, caps, and
++  // skip/flag checks are all per bucket, and everything a bucket
++  // reads (dict paths incl. extra-code matching, user paths to the
++  // end, input text) stays inside the span -- so buckets are cached
++  // individually under a 128-bit span fingerprint plus the user
++  // dictionary state (version + tick). Appending a keystroke leaves
++  // most spans' fingerprints unchanged; only buckets touching the
++  // changed tail miss and re-enroll. Backspace and non-append edits
++  // miss naturally through the fingerprint; learning bumps the
++  // user-dict version. A hit returns the identical bucket the
++  // uncached lookup+enroll would produce.
++  const uint64_t ud_version = user_dict ? user_dict->version() : 0;
++  const uint64_t ud_tick =
++      user_dict ? static_cast<uint64_t>(user_dict->tick()) : 0;
++  const string& seg_input = syllabifier_->input();
++  // Short inputs: most spans touch the changing tail, so cache
++  // bookkeeping costs more than re-enrollment; skip the cache.
++  const bool use_enroll_cache = syllable_graph.interpreted_length >= 12;
++  const SpanHasher hasher(syllable_graph, seg_input);
+   for (const auto& x : syllable_graph.edges) {
+-    auto& same_start_pos = graph[x.first];
++    const size_t start = x.first;
++    const std::set<size_t> ends = ReachableEnds(syllable_graph, start);
++    auto make_key = [&](size_t end) {
++      auto [h1, h2] = hasher.SpanHash(start, end);
++      string key;
++      AppendU64(&key, start);
++      AppendU64(&key, end);
++      AppendU64(&key, ud_version);
++      AppendU64(&key, ud_tick);
++      AppendU64(&key, h1);
++      AppendU64(&key, h2);
++      return key;
++    };
++    auto& same_start_pos = graph[start];
++    std::set<size_t> missing;
++    for (size_t end : ends) {
++      const auto* bucket =
++          use_enroll_cache ? translator_->EnrollCacheLookup(make_key(end))
++                           : nullptr;
++      if (!bucket) {
++        missing.insert(end);
++        continue;
++      }
++      if (bucket->entries.empty())
++        continue;
++      same_start_pos[end] = bucket->entries;
++      for (size_t i = 0; i < bucket->entries.size(); ++i)
++        enrolled_flags_[bucket->entries[i].get()] = bucket->flags[i];
++    }
++    if (missing.empty())
++      continue;
+     if (user_dict) {
        EnrollEntries(same_start_pos,
-                     user_dict->Lookup(syllable_graph,
-                                       x.first,
+-                    user_dict->Lookup(syllable_graph,
+-                                      x.first,
 -                                      kMaxSyllablesForUserPhraseQuery));
++                    user_dict->Lookup(syllable_graph, start,
 +                                      kMaxSyllablesForUserPhraseQuery),
-+                    x.first, false);
++                    start, false, &missing);
      }
      // merge lookup results
 -    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first));
-+    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first),
-+                  x.first, true);
-   }
--  if (auto sentence =
--      poet_->MakeSentence(graph,
--                          syllable_graph.interpreted_length,
--                          translator_->GetPrecedingText(start_))) {
++    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, start),
++                  start, true, &missing);
++    for (size_t end : missing) {
++      if (!use_enroll_cache)
++        break;
++      ScriptTranslator::EnrollCacheBucket bucket;
++      auto it = same_start_pos.find(end);
++      if (it != same_start_pos.end())
++        bucket.entries = it->second;
++      bucket.flags.reserve(bucket.entries.size());
++      for (const auto& entry : bucket.entries) {
++        auto cached = enrolled_flags_.find(entry.get());
++        bucket.flags.push_back(
++            cached != enrolled_flags_.end()
++                ? cached->second
++                : syllabifier_->ShortenedSyllableFlags(entry->code,
++                                                       start, end));
++      }
++      translator_->EnrollCacheStore(make_key(end), std::move(bucket));
++    }
++  }
 +  // Round 18 (B-line, direction 1): sentence-level precision -- for
 +  // every enrolled entry, record which of its syllables are matched by
 +  // a shortened spelling (abbreviation or shortening derive rule) on
@@ -2512,7 +3636,11 @@ index e220aed9..f8203c45 100644
 +                                                       sv.first, ev.first);
 +      }
 +    }
-+  }
+   }
+-  if (auto sentence =
+-      poet_->MakeSentence(graph,
+-                          syllable_graph.interpreted_length,
+-                          translator_->GetPrecedingText(start_))) {
 +  auto extension_cost = [&](const DictEntry& entry,
 +                            size_t /*start*/, size_t /*end*/,
 +                            bool is_first, bool is_last) {
@@ -2559,14 +3687,15 @@ index e220aed9..f8203c45 100644
  
  }  // namespace rime
 diff --git a/src/rime/gear/script_translator.h b/src/rime/gear/script_translator.h
-index a681a114..9e5703c5 100644
+index a681a114..6a6212f7 100644
 --- a/src/rime/gear/script_translator.h
 +++ b/src/rime/gear/script_translator.h
-@@ -7,16 +7,17 @@
+@@ -7,16 +7,18 @@
  #ifndef RIME_SCRIPT_TRANSLATOR_H_
  #define RIME_SCRIPT_TRANSLATOR_H_
  
 +#include <deque>
++#include <unordered_map>
  #include <rime/common.h>
  #include <rime/translation.h>
  #include <rime/translator.h>
@@ -2581,7 +3710,37 @@ index a681a114..9e5703c5 100644
  class Corrector;
  struct DictEntry;
  class Dictionary;
-@@ -50,6 +51,13 @@ class ScriptTranslator : public Translator,
+@@ -37,6 +39,29 @@ class ScriptTranslator : public Translator,
+   string FormatPreedit(const string& preedit);
+   string Spell(const Code& code);
+   string GetPrecedingText(size_t start) const;
++  Engine* engine() const { return engine_; }
++
++  // Round 20: incremental enrollment cache for MakeSentences.
++  // Per-keypress graph construction re-ran Dictionary/UserDictionary
++  // Lookup for every start position; Lookup+enrollment dominate the
++  // per-keypress cost on long inputs. Enrollment is independent per
++  // (start, end) bucket, and a bucket depends only on the
++  // syllable-graph subgraph inside its span (dict paths incl.
++  // extra-code matching, user paths to the end, skip/flag checks),
++  // the input text of the span, and the user dictionary state
++  // (version + tick). Buckets are cached under a 128-bit fingerprint
++  // of exactly those inputs, so appending a keystroke only
++  // recomputes buckets touching the changed tail; backspace and
++  // non-append edits miss naturally through the fingerprint, and
++  // learning bumps the user-dict version. The graph produced is
++  // identical to the uncached one.
++  struct EnrollCacheBucket {
++    DictEntryList entries;
++    // shortened-syllable flags, parallel to entries
++    vector<vector<char>> flags;
++  };
++  const EnrollCacheBucket* EnrollCacheLookup(const string& key);
++  void EnrollCacheStore(const string& key, EnrollCacheBucket bucket);
+ 
+   // options
+   int max_homophones() const { return max_homophones_; }
+@@ -50,6 +75,19 @@ class ScriptTranslator : public Translator,
    bool enable_correction_ = false;
    the<Corrector> corrector_;
    the<Poet> poet_;
@@ -2592,6 +3751,12 @@ index a681a114..9e5703c5 100644
 +  // rule-based encoder (which pinyin schemas do not enable).
 +  std::deque<std::pair<string, Code>> code_history_;
 +  void MemorizeCommitHistory(const CommitEntry& commit_entry);
++  // Round 20: see EnrollCacheBucket above. Bounded: cleared whole
++  // when it grows past kEnrollCacheMaxEntries (keys embed the user
++  // dictionary version, so stale entries would never hit again
++  // anyway after learning; the cap only bounds memory).
++  static const size_t kEnrollCacheMaxEntries = 8192;
++  std::unordered_map<string, EnrollCacheBucket> enroll_cache_;
  };
  
  }  // namespace rime
@@ -2622,10 +3787,10 @@ index e40bc6df..1ab29362 100644
        LOG(ERROR) << "error backing up file " << backup.string();
        ++failure;
 diff --git a/src/rime_api.cc b/src/rime_api.cc
-index 211b9f80..fc8253ef 100644
+index 211b9f80..517146cc 100644
 --- a/src/rime_api.cc
 +++ b/src/rime_api.cc
-@@ -213,6 +213,31 @@ RIME_API void RimeClearComposition(RimeSessionId session_id) {
+@@ -213,6 +213,61 @@ RIME_API void RimeClearComposition(RimeSessionId session_id) {
    session->ClearComposition();
  }
  
@@ -2654,22 +3819,54 @@ index 211b9f80..fc8253ef 100644
 +  return True;
 +}
 +
++RIME_API Bool RimeReplaceInputSpan(RimeSessionId session_id, size_t pos,
++                                   size_t count, const char* text) {
++  if (!text)
++    return False;
++  an<Session> session(Service::instance().GetSession(session_id));
++  if (!session)
++    return False;
++  Context* ctx = session->context();
++  if (!ctx)
++    return False;
++  // One context update: Compose re-segments from the first differing
++  // position, keeping selected segments that end at or before pos.
++  return Bool(ctx->ReplaceInputSpan(pos, count, text));
++}
++
++RIME_API Bool RimeLockInputSpan(RimeSessionId session_id, size_t pos,
++                                size_t count, const char* text) {
++  if (!text)
++    return False;
++  an<Session> session(Service::instance().GetSession(session_id));
++  if (!session)
++    return False;
++  Context* ctx = session->context();
++  if (!ctx)
++    return False;
++  // Like RimeReplaceInputSpan, plus the replaced span is pinned as
++  // one exact syllable (see Context::LockInputSpan).
++  return Bool(ctx->LockInputSpan(pos, count, text));
++}
++
  // output
  
  static void rime_candidate_copy(RimeCandidate* dest, const an<Candidate>& src) {
-@@ -1041,6 +1066,7 @@ RIME_API RimeApi* rime_get_api() {
+@@ -1041,6 +1096,9 @@ RIME_API RimeApi* rime_get_api() {
      s_api.process_key = &RimeProcessKey;
      s_api.commit_composition = &RimeCommitComposition;
      s_api.clear_composition = &RimeClearComposition;
 +    s_api.replace_input = &RimeReplaceInput;
++    s_api.replace_input_span = &RimeReplaceInputSpan;
++    s_api.lock_input_span = &RimeLockInputSpan;
      s_api.get_commit = &RimeGetCommit;
      s_api.free_commit = &RimeFreeCommit;
      s_api.get_context = &RimeGetContext;
 diff --git a/src/rime_api.h b/src/rime_api.h
-index 24c4404e..ee89bfea 100644
+index 24c4404e..fb1b94bc 100644
 --- a/src/rime_api.h
 +++ b/src/rime_api.h
-@@ -266,6 +266,24 @@ RIME_API Bool RimeProcessKey(RimeSessionId session_id, int keycode, int mask);
+@@ -266,6 +266,58 @@ RIME_API Bool RimeProcessKey(RimeSessionId session_id, int keycode, int mask);
  RIME_API Bool RimeCommitComposition(RimeSessionId session_id);
  RIME_API void RimeClearComposition(RimeSessionId session_id);
  
@@ -2691,10 +3888,44 @@ index 24c4404e..ee89bfea 100644
 + */
 +RIME_API Bool RimeReplaceInput(RimeSessionId session_id, const char* input);
 +
++/*!
++ * Replace a span of the composition input, preserving selected segments.
++ *
++ * Round 20 (fork). Unlike RimeReplaceInput(), which discards the whole
++ * composition, this replaces input[pos, pos+count) with `text`, moves
++ * the caret to the end and runs a single Compose pass. Segments that
++ * end at or before `pos` keep their selection (segmentation keeps
++ * segments up to the first differing input position), so a partially
++ * selected composition retains its selected prefix and only the
++ * remainder is re-segmented and translated. The eventual commit then
++ * covers the whole assembled text, which is what user-dictionary
++ * phrase learning and preceding-text context need. Nothing is
++ * committed by this call itself.
++ * Returns False if the session does not exist, `text` is NULL, or
++ * the span is out of range.
++ */
++RIME_API Bool RimeReplaceInputSpan(RimeSessionId session_id, size_t pos,
++                                   size_t count, const char* text);
++
++/*!
++ * Replace an input span and pin it as one exact syllable.
++ *
++ * Like RimeReplaceInputSpan(), and additionally records the
++ * replaced span as locked: the syllabifier only allows the
++ * span's exact full-length normal spelling there, so locked
++ * letters (e.g. "ba") cannot be re-parsed into abbreviation
++ * syllables (b+a). The pin releases automatically when the input
++ * text at the span changes (backspace, retyping, commit).
++ * Returns False if the session does not exist, `text` is NULL, or
++ * the span is out of range.
++ */
++RIME_API Bool RimeLockInputSpan(RimeSessionId session_id, size_t pos,
++                                size_t count, const char* text);
++
  // Output
  
  RIME_API Bool RimeGetCommit(RimeSessionId session_id, RimeCommit* commit);
-@@ -556,6 +574,15 @@ typedef struct rime_api_t {
+@@ -556,6 +608,31 @@ typedef struct rime_api_t {
    Bool (*delete_candidate)(RimeSessionId session_id, size_t index);
    //! delete a candidate from current page.
    Bool (*delete_candidate_on_current_page)(RimeSessionId session_id, size_t index);
@@ -2707,6 +3938,22 @@ index 24c4404e..ee89bfea 100644
 +   *  appended at the end of the struct to preserve ABI layout.
 +   */
 +  Bool (*replace_input)(RimeSessionId session_id, const char* input);
++
++  //! Replace an input span, preserving selected segments.
++  /*!
++   *  See RimeReplaceInputSpan(). Added in fork (round 20); appended
++   *  at the end of the struct to preserve ABI layout.
++   */
++  Bool (*replace_input_span)(RimeSessionId session_id, size_t pos,
++                             size_t count, const char* text);
++
++  //! Replace an input span and pin it as one exact syllable.
++  /*!
++   *  See RimeLockInputSpan(). Added in fork (round 20); appended
++   *  at the end of the struct to preserve ABI layout.
++   */
++  Bool (*lock_input_span)(RimeSessionId session_id, size_t pos,
++                          size_t count, const char* text);
  } RimeApi;
  
  //! API entry
