@@ -1,0 +1,194 @@
+--- a/octagram.h
++++ b/octagram.h
+@@ -27,6 +27,7 @@
+                          const string& word,
+                          bool is_rear) override;
+   bool compression_enabled() const override;
++  size_t lines_per_last_word() const override;
+ 
+  private:
+   double QueryImpl(const string& context,
+--- a/octagram.cc
++++ b/octagram.cc
+@@ -22,6 +22,35 @@
+   // collocation_scale_soft (0 = hard cap).
+   double collocation_scale_cap = 0;
+   double collocation_scale_soft = 0;
++  // Step 3 (root-cause): Katz-style char-bigram backoff on gram
++  // miss. When no collocation key beats the miss floor, lift the
++  // miss by alpha * log(P(c2|c1)/P(c2)) (c1 = last context char,
++  // c2 = first word char), capped at char_backoff_cap. Backoff
++  // ratios live in the gram as keys "c1c2#" (value = ratio *
++  // kValueScale, ratio >= 0). alpha = 0 (default) disables the
++  // backoff entirely (inert, upstream behavior). This is
++  // context-sensitive, unlike a global miss-penalty raise (which
++  // revived garbage when measured: -6 -> 现在打折对眼 #1).
++  double char_backoff_alpha = 0;
++  double char_backoff_cap = 6.0;
++  // Step 3: Poet beam lines per last word (default 3).
++  int lines_per_last_word = 3;
++  // Step 3 (root-cause): sentence-initial (BOS) prior. Upstream
++  // returns the miss penalty for empty context, discarding all
++  // first-word discrimination. BOS keys "^word" store
++  // net = log(P(word|BOS)/P(word)) (PMI), so dict(w) + BOS(w)
++  // approximates log P(w|BOS). result = miss + alpha*(net+12).
++  // alpha = 0 (default) disables (inert).
++  double bos_alpha = 0;
++  // Step 3 (root-cause): word-cohesion backoff on miss. A bare
++  // gram key equal to the whole word measures its internal
++  // boundary cohesion (P(second part | first part) PMI from
++  // corpus windows). On a context miss, lift by alpha * bare_net
++  // when bare_net >= cohesion_min, capped at cohesion_cap.
++  // alpha = 0 (default) disables (inert).
++  double cohesion_alpha = 0;
++  double cohesion_min = 4.0;
++  double cohesion_cap = 8.0;
+ };
+ 
+ const ResourceType kGramDbType = {"gram_db", "", ".gram"};
+@@ -52,6 +81,19 @@
+                       &config_->collocation_scale_cap);
+     config->GetDouble("grammar/collocation_scale_soft",
+                       &config_->collocation_scale_soft);
++    config->GetDouble("grammar/char_backoff_alpha",
++                      &config_->char_backoff_alpha);
++    config->GetDouble("grammar/char_backoff_cap",
++                      &config_->char_backoff_cap);
++    config->GetInt("grammar/lines_per_last_word",
++                   &config_->lines_per_last_word);
++    config->GetDouble("grammar/bos_alpha", &config_->bos_alpha);
++    config->GetDouble("grammar/cohesion_alpha",
++                      &config_->cohesion_alpha);
++    config->GetDouble("grammar/cohesion_min",
++                      &config_->cohesion_min);
++    config->GetDouble("grammar/cohesion_cap",
++                      &config_->cohesion_cap);
+   }
+   if (!language.empty()) {
+     db_ = component->GetDb(language);
+@@ -130,25 +172,54 @@
+   return config_->collocation_scale_cap > 0;
+ }
+ 
++size_t Octagram::lines_per_last_word() const {
++  return config_->lines_per_last_word > 0
++      ? static_cast<size_t>(config_->lines_per_last_word)
++      : 3;
++}
++
+ double Octagram::QueryImpl(const string& context,
+                            const string& word,
+                            bool is_rear,
+                            bool compress) {
+-  if (!db_ || context.empty()) {
++  if (!db_) {
+     return config_->non_collocation_penalty;
+   }
+   double result = config_->non_collocation_penalty;
+   GramDb::Match matches[GramDb::kMaxResults];
+   int n = (std::min)(grammar::kMaxEncodedUnicode,
+                      config_->collocation_max_length - 1);
+-  int context_len = 0;
+-  string context_query = grammar::encode(
+-      last_n_unicode(context, n, context_len),
+-      str_end(context));
+   int word_query_len = 0;
+   string word_query = grammar::encode(
+       str_begin(word),
+       first_n_unicode(word, n, word_query_len));
++  if (context.empty()) {
++    // Step 3: BOS prior (see GrammarConfig). Full-word "^word"
++    // key only; anything else keeps the upstream miss.
++    if (config_->bos_alpha > 0 && !word.empty()) {
++      int word_len = utf8::unchecked::distance(
++          word.c_str(), word.c_str() + word.length());
++      if (word_query_len == word_len) {
++        string bos_query = "^" + word_query;
++        int num_results = db_->Lookup("", bos_query, matches);
++        for (auto i = 0; i < num_results; ++i) {
++          if (matches[i].length == bos_query.length()) {
++            double net = scale_value(matches[i].value) +
++                config_->collocation_penalty;
++            result = config_->non_collocation_penalty +
++                config_->bos_alpha *
++                    (net - config_->non_collocation_penalty);
++            break;
++          }
++        }
++      }
++    }
++    return result;
++  }
++  int context_len = 0;
++  string context_query = grammar::encode(
++      last_n_unicode(context, n, context_len),
++      str_end(context));
+   for (const char* context_ptr = str_begin(context_query);
+        context_len > 0;
+        --context_len, context_ptr = grammar::next_unicode(context_ptr)) {
+@@ -207,6 +278,65 @@
+       DLOG(INFO) << "update: " << word << "$ / " << result;
+     }
+   }
++  // Step 3: char-bigram backoff on miss. Only fires when no
++  // collocation (or rear) key beat the miss floor, so hits are
++  // untouched; the lift is proportional to how strongly the
++  // context's last char predicts the word's first char.
++  if (config_->char_backoff_alpha > 0 &&
++      result == config_->non_collocation_penalty &&
++      !context.empty() && !word.empty()) {
++    int c1_len = 0, c2_len = 0;
++    const char* c1_ptr = last_n_unicode(context, 1, c1_len);
++    const char* c2_end = first_n_unicode(word, 1, c2_len);
++    string backoff_context = grammar::encode(c1_ptr, str_end(context));
++    string backoff_word = grammar::encode(str_begin(word), c2_end) + "#";
++    int num_results = db_->Lookup(backoff_context, backoff_word, matches);
++    for (auto i = 0; i < num_results; ++i) {
++      if (matches[i].length == backoff_word.length()) {
++        double ratio = scale_value(matches[i].value);
++        double gain = (std::min)(config_->char_backoff_alpha * ratio,
++                                 config_->char_backoff_cap);
++        if (gain > 0) {
++          result = config_->non_collocation_penalty + gain;
++          DLOG(INFO) << "char backoff: " << context << " + " << word
++                     << " ratio=" << ratio << " gain=" << gain;
++        }
++        break;
++      }
++    }
++  }
++  // Step 3: word-cohesion backoff on miss (see GrammarConfig).
++  // Bare key == whole word; fires only for strongly cohesive
++  // words, so ordinary misses keep the full penalty.
++  if (config_->cohesion_alpha > 0 &&
++      result == config_->non_collocation_penalty && !word.empty()) {
++    int word_len = utf8::unchecked::distance(
++        word.c_str(), word.c_str() + word.length());
++    if (word_query_len == word_len) {
++      // Bare keys carry a trailing '!' marker so they can never
++      // match as ctx+pre pair keys in the suffix loop above.
++      string bare_query = word_query + "!";
++      int num_results = db_->Lookup("", bare_query, matches);
++      for (auto i = 0; i < num_results; ++i) {
++        if (matches[i].length == bare_query.length()) {
++          double bare_net = scale_value(matches[i].value) +
++              config_->collocation_penalty;
++          if (bare_net >= config_->cohesion_min) {
++            double gain = (std::min)(
++                config_->cohesion_alpha * bare_net,
++                config_->cohesion_cap);
++            if (gain > 0) {
++              result = config_->non_collocation_penalty + gain;
++              DLOG(INFO) << "cohesion backoff: " << context << " + "
++                         << word << " bare_net=" << bare_net
++                         << " gain=" << gain;
++            }
++          }
++          break;
++        }
++      }
++    }
++  }
+   DLOG(INFO) << "context = " << context << ", word = " << word
+              << " / " << result;
+   return result;

@@ -1306,7 +1306,7 @@ index ac44365f..9ff9d249 100644
  endif()
 +
 diff --git a/src/rime/algo/syllabifier.cc b/src/rime/algo/syllabifier.cc
-index 718d48d4..f343d6b9 100644
+index 718d48d4..30b13242 100644
 --- a/src/rime/algo/syllabifier.cc
 +++ b/src/rime/algo/syllabifier.cc
 @@ -94,7 +94,31 @@ int Syllabifier::BuildSyllableGraph(const string &input,
@@ -1407,11 +1407,26 @@ index 718d48d4..f343d6b9 100644
              props.type = kCompletion;
              props.credibility += kCompletionPenalty;
              props.end_pos = end_pos;
+@@ -248,7 +311,13 @@ int Syllabifier::BuildSyllableGraph(const string &input,
+ 
+ void Syllabifier::CheckOverlappedSpellings(SyllableGraph *graph,
+                                            size_t start, size_t end) {
+-  const double kPenaltyForAmbiguousSyllable = -23.025850929940457; // log(1e-10)
++  // Step 3: was a hardcoded log(1e-10) cliff. On 9-key digit input
++  // the joint ambiguity is inherent (every digit string has many
++  // syllable parses), so the cliff lands on correct words by
++  // accident of neighboring parses (measured: ti in 体验 penalized
++  // because dui overlaps the same digits). Schemes can soften via
++  // speller/ambiguous_joint_penalty; default preserves upstream.
++  const double kPenaltyForAmbiguousSyllable = ambiguous_joint_penalty_;
+   if (!graph || graph->edges.find(start) == graph->edges.end())
+     return;
+   // if "Z" = "YX", mark the vertex between Y and X an ambiguous syllable joint
 diff --git a/src/rime/algo/syllabifier.h b/src/rime/algo/syllabifier.h
-index 54766c0e..63ed3376 100644
+index 54766c0e..259f1e22 100644
 --- a/src/rime/algo/syllabifier.h
 +++ b/src/rime/algo/syllabifier.h
-@@ -57,6 +57,14 @@ class Syllabifier {
+@@ -57,6 +57,22 @@ class Syllabifier {
                                    Prism &prism,
                                    SyllableGraph *graph);
    RIME_API void EnableCorrection(Corrector* corrector);
@@ -1423,14 +1438,23 @@ index 54766c0e..63ed3376 100644
 +  void set_locked_spans(vector<std::pair<size_t, size_t>> spans) {
 +    locked_spans_ = std::move(spans);
 +  }
++  // Step 3 (root-cause): credibility penalty applied to syllables
++  // at an ambiguous joint (CheckOverlappedSpellings). Default is
++  // the upstream log(1e-10); schemes whose input is inherently
++  // ambiguous (9-key digits) can soften it via
++  // speller/ambiguous_joint_penalty so dict+grammar arbitrate.
++  void set_ambiguous_joint_penalty(double penalty) {
++    ambiguous_joint_penalty_ = penalty;
++  }
  
   protected:
    void CheckOverlappedSpellings(SyllableGraph *graph,
-@@ -67,6 +75,7 @@ class Syllabifier {
+@@ -67,6 +83,8 @@ class Syllabifier {
    bool enable_completion_ = false;
    bool strict_spelling_ = false;
    Corrector* corrector_ = nullptr;
 +  vector<std::pair<size_t, size_t>> locked_spans_;
++  double ambiguous_joint_penalty_ = -23.025850929940457;  // log(1e-10)
  };
  
  }  // namespace rime
@@ -2187,10 +2211,10 @@ index 062fb690..43d28855 100644
  };
  
 diff --git a/src/rime/gear/grammar.h b/src/rime/gear/grammar.h
-index 9d545ed7..1b98c87d 100644
+index 9d545ed7..f3d0c026 100644
 --- a/src/rime/gear/grammar.h
 +++ b/src/rime/gear/grammar.h
-@@ -15,6 +15,18 @@ class Grammar : public Class<Grammar, Config*> {
+@@ -15,6 +15,23 @@ class Grammar : public Class<Grammar, Config*> {
                         const string& word,
                         bool is_rear) = 0;
  
@@ -2206,22 +2230,31 @@ index 9d545ed7..1b98c87d 100644
 +  }
 +  virtual bool compression_enabled() const { return false; }
 +
++  // Step 3 (root-cause): beam lines kept per last word in Poet's
++  // BeamSearch. Default 3 (Round 19). Grammars may override via
++  // config so the 3->4 experiment runs without a rebuild.
++  virtual size_t lines_per_last_word() const { return 3; }
++
    inline static double Evaluate(const string& context,
                                  const string& entry_text,
                                  double entry_weight,
 diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
-index 7cf9ce17..a2354735 100644
+index 7cf9ce17..c4551959 100644
 --- a/src/rime/gear/poet.cc
 +++ b/src/rime/gear/poet.cc
-@@ -7,6 +7,7 @@
+@@ -7,7 +7,11 @@
  // 2011-10-06 GONG Chen <chen.sst@gmail.com>
  //
  #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
 +#include <deque>
  #include <functional>
++#include <type_traits>
  #include <rime/candidate.h>
  #include <rime/config.h>
-@@ -109,21 +110,36 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
+ #include <rime/dict/vocabulary.h>
+@@ -109,21 +113,36 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
    return false;
  }
  
@@ -2267,7 +2300,7 @@ index 7cf9ce17..a2354735 100644
    }
    return top;
  }
-@@ -133,10 +149,16 @@ using UpdateLineCandidate = function<void (const Line& candidate)>;
+@@ -133,10 +152,16 @@ using UpdateLineCandidate = function<void (const Line& candidate)>;
  struct BeamSearch {
    using State = LineCandidates;
  
@@ -2285,7 +2318,7 @@ index 7cf9ce17..a2354735 100644
    }
  
    static void ForEachCandidate(const State& state,
-@@ -149,21 +171,39 @@ struct BeamSearch {
+@@ -149,21 +174,39 @@ struct BeamSearch {
      }
    }
  
@@ -2293,14 +2326,14 @@ index 7cf9ce17..a2354735 100644
 -    const auto& key = new_line.last_word();
 -    return state[key];
 +  static void UpdateLine(State& state, const Line& new_line,
-+                         Poet::Compare compare) {
++                         Poet::Compare compare, size_t lines_cap) {
 +    auto& lines = state[new_line.last_word()];
-+    // insert keeping descending order, cap at kLinesPerLastWord
++    // insert keeping descending order, cap at lines_cap
 +    auto pos = lines.begin();
 +    while (pos != lines.end() && !compare(*pos, new_line)) ++pos;
-+    if (pos == lines.end() && lines.size() >= kLinesPerLastWord) return;
++    if (pos == lines.end() && lines.size() >= lines_cap) return;
 +    lines.insert(pos, new_line);
-+    if (lines.size() > kLinesPerLastWord) lines.pop_back();
++    if (lines.size() > lines_cap) lines.pop_back();
    }
  
    static const Line& BestLineInState(const State& final_state,
@@ -2331,14 +2364,14 @@ index 7cf9ce17..a2354735 100644
  };
  
  struct DynamicProgramming {
-@@ -179,20 +219,31 @@ struct DynamicProgramming {
+@@ -179,22 +222,35 @@ struct DynamicProgramming {
      update(state);
    }
  
 -  static Line& BestLineToUpdate(State& state, const Line& new_line) {
 -    return state;
 +  static void UpdateLine(State& state, const Line& new_line,
-+                         Poet::Compare compare) {
++                         Poet::Compare compare, size_t /*lines_cap*/) {
 +    if (state.empty() || compare(state, new_line)) state = new_line;
    }
  
@@ -2367,18 +2400,22 @@ index 7cf9ce17..a2354735 100644
 +    size_t max_sentences) {
    map<int, typename Strategy::State> states;
    Strategy::Initiate(states[0]);
++  const size_t lines_cap =
++      grammar_ ? grammar_->lines_per_last_word() : kLinesPerLastWord;
    for (const auto& sv : graph) {
-@@ -202,7 +253,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+     size_t start_pos = sv.first;
+     if (states.find(start_pos) == states.end())
+@@ -202,7 +258,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
      DLOG(INFO) << "start pos: " << start_pos;
      const auto& source_state = states[start_pos];
      const auto update =
 -        [this, &states, &sv, start_pos, total_length, &preceding_text]
 +        [this, &states, &sv, start_pos, total_length, &preceding_text,
-+         &extension_cost]
++         &extension_cost, lines_cap]
          (const Line& candidate) {
            for (const auto& ev : sv.second) {
              size_t end_pos = ev.first;
-@@ -216,45 +268,187 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -216,45 +273,188 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
              for (const auto& entry : entries) {
                const string& context =
                    candidate.empty() ? preceding_text : candidate.context();
@@ -2408,7 +2445,8 @@ index 7cf9ce17..a2354735 100644
 +              DLOG(INFO) << "line ending at " << end_pos
 +                         << " with text: ..." << new_line.last_word()
 +                         << " weight: " << new_line.weight;
-+              Strategy::UpdateLine(target_state, new_line, compare_);
++              Strategy::UpdateLine(target_state, new_line, compare_,
++                                   lines_cap);
              }
            }
          };
@@ -2643,7 +2681,7 @@ index c9cc822e..ce3c2430 100644
    const Language* language_;
    the<Grammar> grammar_;
 diff --git a/src/rime/gear/script_translator.cc b/src/rime/gear/script_translator.cc
-index e220aed9..988f2d49 100644
+index e220aed9..9ac9df9b 100644
 --- a/src/rime/gear/script_translator.cc
 +++ b/src/rime/gear/script_translator.cc
 @@ -7,10 +7,15 @@
@@ -2856,7 +2894,16 @@ index e220aed9..988f2d49 100644
  static bool syllabify_dfs(SyllabifyTask* task,
                            size_t depth, size_t current_pos) {
    if (depth == task->code.size()) {
-@@ -90,8 +282,35 @@ class ScriptSyllabifier : public PhraseSyllabifier {
+@@ -80,6 +272,8 @@ class ScriptSyllabifier : public PhraseSyllabifier {
+         syllabifier_(translator->delimiters(),
+                      translator->enable_completion(),
+                      translator->strict_spelling()) {
++    syllabifier_.set_ambiguous_joint_penalty(
++        translator->ambiguous_joint_penalty());
+     if (corrector) {
+       syllabifier_.EnableCorrection(corrector);
+     }
+@@ -90,8 +284,35 @@ class ScriptSyllabifier : public PhraseSyllabifier {
    string GetPreeditString(const Phrase& cand) const;
    string GetOriginalSpelling(const Phrase& cand) const;
    bool IsCandidateCorrection(const Phrase& cand) const;
@@ -2892,7 +2939,7 @@ index e220aed9..988f2d49 100644
  
   protected:
    ScriptTranslator* translator_;
-@@ -126,8 +345,11 @@ class ScriptTranslation : public Translation {
+@@ -126,8 +347,11 @@ class ScriptTranslation : public Translation {
    void PrepareCandidate();
    template <class QueryResult>
    void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
@@ -2906,7 +2953,7 @@ index e220aed9..988f2d49 100644
  
    ScriptTranslator* translator_;
    Poet* poet_;
-@@ -136,7 +358,14 @@ class ScriptTranslation : public Translation {
+@@ -136,7 +360,14 @@ class ScriptTranslation : public Translation {
  
    an<DictEntryCollector> phrase_;
    an<UserDictEntryCollector> user_phrase_;
@@ -2922,7 +2969,7 @@ index e220aed9..988f2d49 100644
  
    an<Phrase> candidate_ = nullptr;
  
-@@ -245,9 +474,108 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
+@@ -245,9 +476,108 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
      }
    }
    user_dict_->UpdateEntry(commit_entry, 1);
@@ -3031,7 +3078,7 @@ index e220aed9..988f2d49 100644
  // ScriptSyllabifier implementation
  
  Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
-@@ -273,6 +601,20 @@ Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
+@@ -273,6 +603,20 @@ Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
  }
  
  size_t ScriptSyllabifier::BuildSyllableGraph(Prism& prism) {
@@ -3052,7 +3099,7 @@ index e220aed9..988f2d49 100644
    return (size_t)syllabifier_.BuildSyllableGraph(input_,
                                                   prism,
                                                   &syllable_graph_);
-@@ -316,6 +658,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
+@@ -316,6 +660,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
    return false;
  }
  
@@ -3339,7 +3386,7 @@ index e220aed9..988f2d49 100644
  string ScriptSyllabifier::GetPreeditString(const Phrase& cand) const {
    const auto& delimiters = translator_->delimiters();
    std::stack<size_t> lengths;
-@@ -368,14 +990,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+@@ -368,14 +992,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
    if (!phrase_ && !user_phrase_)
      return false;
    // make sentences when there is no exact-matching phrase candidate
@@ -3392,7 +3439,7 @@ index e220aed9..988f2d49 100644
    }
  
    if (phrase_)
-@@ -391,9 +1048,9 @@ bool ScriptTranslation::Next() {
+@@ -391,9 +1050,9 @@ bool ScriptTranslation::Next() {
      is_correction = false;
      if (exhausted())
        return false;
@@ -3405,7 +3452,7 @@ index e220aed9..988f2d49 100644
      }
      int user_phrase_code_length = 0;
      if (user_phrase_ && user_phrase_iter_ != user_phrase_->rend()) {
-@@ -464,47 +1121,106 @@ void ScriptTranslation::PrepareCandidate() {
+@@ -464,47 +1123,106 @@ void ScriptTranslation::PrepareCandidate() {
      candidate_ = nullptr;
      return;
    }
@@ -3550,7 +3597,7 @@ index e220aed9..988f2d49 100644
    }
    candidate_ = cand;
  }
-@@ -518,45 +1234,242 @@ bool ScriptTranslation::CheckEmpty() {
+@@ -518,45 +1236,247 @@ bool ScriptTranslation::CheckEmpty() {
  template <class QueryResult>
  void ScriptTranslation::EnrollEntries(
      map<int, DictEntryList>& entries_by_end_pos,
@@ -3594,13 +3641,17 @@ index e220aed9..988f2d49 100644
 +      // size. A global max_homophones raise was measured to break
 +      // 脑子里全是你 (beam crowding); precision-ordered enrollment
 +      // does not.
-+      const size_t kExactCap = 7;
++      // Step 3: cap/scan configurable for the 7->9 experiment;
++      // defaults preserve Round 19/20 (cap 7, scan 22).
++      const size_t kExactCap =
++          static_cast<size_t>(translator_->exact_enrollment_cap());
 +      // Round 20: scan window 40 -> 22 (exact cap stays 7). Rig
 +      // sweep: 20 admits a stretched sentence （现在发展 at #7 on
 +      // 94269243294) because exact entries past the window no longer
 +      // fill the cap; 22 keeps every gate and only churns tail
 +      // candidates; 30 is output-identical to 40 on the battery.
-+      const size_t kScanLimit = 22;
++      const size_t kScanLimit =
++          static_cast<size_t>(translator_->exact_scan_limit());
 +      vector<an<DictEntry>> exact_entries;
 +      vector<an<DictEntry>> shortened_entries;
 +      size_t scanned = 0;
@@ -3775,7 +3826,8 @@ index e220aed9..988f2d49 100644
 +    // words. Rig sweep (device-equivalent engine): 10 keeps
 +    // 脑子里全是你 at #1 while surfacing 现在打字的体验； 13 flips
 +    // 脑子里全是泥 back to #1, 7 leaves 现在打字的体验 invisible.
-+    const double kWordPenalty = 10.0;
++    // Step 3: configurable (translator/word_penalty); default 10.
++    const double kWordPenalty = translator_->word_penalty();
 +    auto it = shortened_flags.find(&entry);
 +    if (it == shortened_flags.end())
 +      return -kWordPenalty;
@@ -3884,6 +3936,65 @@ index a681a114..6a6212f7 100644
  };
  
  }  // namespace rime
+diff --git a/src/rime/gear/translator_commons.cc b/src/rime/gear/translator_commons.cc
+index ba3635c3..c24ed3d0 100644
+--- a/src/rime/gear/translator_commons.cc
++++ b/src/rime/gear/translator_commons.cc
+@@ -125,6 +125,16 @@ TranslatorOptions::TranslatorOptions(const Ticket& ticket) {
+                     &strict_spelling_);
+     config->GetDouble(ticket.name_space + "/initial_quality",
+                       &initial_quality_);
++    config->GetDouble(ticket.name_space + "/ambiguous_joint_penalty",
++                      &ambiguous_joint_penalty_) ||
++        config->GetDouble("speller/ambiguous_joint_penalty",
++                          &ambiguous_joint_penalty_);
++    config->GetDouble(ticket.name_space + "/word_penalty",
++                      &word_penalty_);
++    config->GetInt(ticket.name_space + "/exact_enrollment_cap",
++                   &exact_enrollment_cap_);
++    config->GetInt(ticket.name_space + "/exact_scan_limit",
++                   &exact_scan_limit_);
+     preedit_formatter_.Load(
+         config->GetList(ticket.name_space + "/preedit_format"));
+     comment_formatter_.Load(
+diff --git a/src/rime/gear/translator_commons.h b/src/rime/gear/translator_commons.h
+index de614fdf..48b8b0d7 100644
+--- a/src/rime/gear/translator_commons.h
++++ b/src/rime/gear/translator_commons.h
+@@ -164,6 +164,22 @@ class TranslatorOptions {
+   void set_strict_spelling(bool is_strict) { strict_spelling_ = is_strict; }
+   double initial_quality() const { return initial_quality_; }
+   void set_initial_quality(double quality) { initial_quality_ = quality; }
++  // Step 3 (root-cause): credibility penalty for syllables at an
++  // ambiguous joint (Syllabifier::CheckOverlappedSpellings). The
++  // upstream value log(1e-10) is an absolute cliff; on 9-key digit
++  // input, joints are ambiguous by construction and the cliff hits
++  // correct words arbitrarily (measured: 体验 -23.03 via a dui
++  // overlap). Configurable per scheme; default preserves upstream.
++  double ambiguous_joint_penalty() const { return ambiguous_joint_penalty_; }
++  void set_ambiguous_joint_penalty(double penalty) {
++    ambiguous_joint_penalty_ = penalty;
++  }
++  // Step 3 (root-cause): knobs for the enrollment-cap and
++  // word-penalty experiments. Defaults preserve Round 19/20
++  // behavior exactly (cap 7, scan 22, lambda 10).
++  double word_penalty() const { return word_penalty_; }
++  int exact_enrollment_cap() const { return exact_enrollment_cap_; }
++  int exact_scan_limit() const { return exact_scan_limit_; }
+   Projection& preedit_formatter() { return preedit_formatter_; }
+   Projection& comment_formatter() { return comment_formatter_; }
+ 
+@@ -174,6 +190,10 @@ class TranslatorOptions {
+   bool enable_completion_ = true;
+   bool strict_spelling_ = false;
+   double initial_quality_ = 0.;
++  double ambiguous_joint_penalty_ = -23.025850929940457;  // log(1e-10)
++  double word_penalty_ = 10.0;
++  int exact_enrollment_cap_ = 7;
++  int exact_scan_limit_ = 22;
+   Projection preedit_formatter_;
+   Projection comment_formatter_;
+   Patterns user_dict_disabling_patterns_;
 diff --git a/src/rime/lever/customizer.cc b/src/rime/lever/customizer.cc
 index 349cabb8..c6e4ec4c 100644
 --- a/src/rime/lever/customizer.cc

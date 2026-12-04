@@ -88,6 +88,13 @@ patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/gram_db-1.8.5
 # break the 脑子里全是你 anchor at every useful strength with the
 # current gram, so it ships inert until the gram rebuild.
 patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-output-compression.patch
+
+# Step 3 (root-cause): char-bigram backoff, BOS sentence-initial prior,
+# word-cohesion backoff on bare "!" keys, lines_per_last_word knob.
+# All config-gated (grammar/char_backoff_alpha, grammar/bos_alpha,
+# grammar/cohesion_alpha, grammar/lines_per_last_word), inert by
+# default; Hamster enables BOS 0.9 + cohesion 1.5 with the Step-3 gram.
+patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-step3.patch
   
 # TODO: begin 改写文件内容
 cat << "MODULE" | tee ${RIME_ROOT}/librime/src/rime/core_module.cc
