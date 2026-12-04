@@ -2210,7 +2210,7 @@ index 9d545ed7..1b98c87d 100644
                                  const string& entry_text,
                                  double entry_weight,
 diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
-index 7cf9ce17..52b61fee 100644
+index 7cf9ce17..a2354735 100644
 --- a/src/rime/gear/poet.cc
 +++ b/src/rime/gear/poet.cc
 @@ -7,6 +7,7 @@
@@ -2378,7 +2378,7 @@ index 7cf9ce17..52b61fee 100644
          (const Line& candidate) {
            for (const auto& ev : sv.second) {
              size_t end_pos = ev.first;
-@@ -216,45 +268,170 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -216,45 +268,187 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
              for (const auto& entry : entries) {
                const string& context =
                    candidate.empty() ? preceding_text : candidate.context();
@@ -2454,6 +2454,7 @@ index 7cf9ce17..52b61fee 100644
 +  struct SuffixState {
 +    int accepted = 0;
 +    Code first_code;
++    size_t first_end_pos = 0;
 +    bool runner_up_available = false;
 +  };
 +  vector<an<Sentence>> sentences;
@@ -2465,10 +2466,16 @@ index 7cf9ce17..52b61fee 100644
 +    if (line->empty()) continue;
 +    string suffix_key;
 +    const DictEntry* first_entry = nullptr;
++    size_t first_end_pos = 0;
 +    bool first = true;
 +    for (const auto* c : line->components()) {
 +      if (!c->entry) continue;
-+      if (first) { first = false; first_entry = c->entry; continue; }
++      if (first) {
++        first = false;
++        first_entry = c->entry;
++        first_end_pos = c->end_pos;
++        continue;
++      }
 +      if (!suffix_key.empty()) suffix_key += "|";
 +      suffix_key += c->entry->text;
 +    }
@@ -2480,7 +2487,14 @@ index 7cf9ce17..52b61fee 100644
 +    } else if (suffix_state.accepted == 1 &&
 +               suffix_state.runner_up_available) {
 +      suffix_state.runner_up_available = false;
-+      if (first_entry && first_entry->code == suffix_state.first_code) {
++      // Step 2: runner-up rescue also applies when the first words
++      // occupy the same input span (9-key homophones with different
++      // pinyin codes, e.g. 现在/站在 on 9426924): the dedup victim
++      // is an input-equivalent variant, not a distinct sentence
++      // shape, so admitting it does not flood the budget.
++      if (first_entry &&
++          (first_entry->code == suffix_state.first_code ||
++           first_end_pos == suffix_state.first_end_pos)) {
 +        eligible = true;
 +        is_runner_up = true;
 +      }
@@ -2502,7 +2516,10 @@ index 7cf9ce17..52b61fee 100644
 +      suffix_state.accepted = 2;
 +    } else {
 +      suffix_state.accepted = 1;
-+      if (first_entry) suffix_state.first_code = first_entry->code;
++      if (first_entry) {
++        suffix_state.first_code = first_entry->code;
++        suffix_state.first_end_pos = first_end_pos;
++      }
 +      suffix_state.runner_up_available = true;
 +    }
 +    sentences.push_back(sentence);
