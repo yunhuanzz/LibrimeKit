@@ -1,0 +1,93 @@
+--- a/octagram.h	2026-12-13 16:30:50.209634822 +0000
++++ b/octagram.h	2026-12-13 16:30:50.224663926 +0000
+@@ -28,6 +28,9 @@
+                          bool is_rear) override;
+   bool compression_enabled() const override;
+   size_t lines_per_last_word() const override;
++  bool diverse_head_slot() const override;
++  size_t prefix_cap() const override;
++  size_t head_cap() const override;
+ 
+  private:
+   double QueryImpl(const string& context,
+--- a/octagram.cc	2026-12-13 16:30:50.168047379 +0000
++++ b/octagram.cc	2026-12-13 16:30:50.220512095 +0000
+@@ -51,6 +51,21 @@
+   double cohesion_alpha = 0;
+   double cohesion_min = 4.0;
+   double cohesion_cap = 8.0;
++  // Step 4 (root-cause): BOS lookup word-length cap. The pair-key
++  // query truncates words to collocation_max_length-1 chars (3),
++  // which silently denied the BOS prior to every sentence-initial
++  // word of 4+ chars （我试一下 got the full -12 miss while 我是
++  // got its BOS lift: ~11 nats of arbitrary head gap). When
++  // bos_max_word_length > 0, the BOS branch encodes up to that
++  // many unicode chars of the word and requires the whole word
++  // encoded. 0 (default) = legacy truncation.
++  int bos_max_word_length = 0;
++  // Step 4: Poet beam diversity + emission prefix cap (see
++  // Grammar). Defaults off (inert).
++  bool diverse_head_slot = false;
++  int prefix_cap = 0;
++  // Step 4c: emission head cap (see Grammar). 0 = off.
++  int head_cap = 0;
+ };
+ 
+ const ResourceType kGramDbType = {"gram_db", "", ".gram"};
+@@ -87,6 +102,12 @@
+                       &config_->char_backoff_cap);
+     config->GetInt("grammar/lines_per_last_word",
+                    &config_->lines_per_last_word);
++    config->GetInt("grammar/bos_max_word_length",
++                   &config_->bos_max_word_length);
++    config->GetBool("grammar/diverse_head_slot",
++                    &config_->diverse_head_slot);
++    config->GetInt("grammar/prefix_cap", &config_->prefix_cap);
++    config->GetInt("grammar/head_cap", &config_->head_cap);
+     config->GetDouble("grammar/bos_alpha", &config_->bos_alpha);
+     config->GetDouble("grammar/cohesion_alpha",
+                       &config_->cohesion_alpha);
+@@ -178,6 +199,22 @@
+       : 3;
+ }
+ 
++bool Octagram::diverse_head_slot() const {
++  return config_->diverse_head_slot;
++}
++
++size_t Octagram::prefix_cap() const {
++  return config_->prefix_cap > 0
++      ? static_cast<size_t>(config_->prefix_cap)
++      : 0;
++}
++
++size_t Octagram::head_cap() const {
++  return config_->head_cap > 0
++      ? static_cast<size_t>(config_->head_cap)
++      : 0;
++}
++
+ double Octagram::QueryImpl(const string& context,
+                            const string& word,
+                            bool is_rear,
+@@ -199,8 +236,18 @@
+     if (config_->bos_alpha > 0 && !word.empty()) {
+       int word_len = utf8::unchecked::distance(
+           word.c_str(), word.c_str() + word.length());
+-      if (word_query_len == word_len) {
+-        string bos_query = "^" + word_query;
++      // Step 4: BOS keys are full-word; encode up to
++      // bos_max_word_length chars instead of the pair-key cap.
++      string bos_word_query = word_query;
++      int bos_word_query_len = word_query_len;
++      if (config_->bos_max_word_length > 0) {
++        bos_word_query = grammar::encode(
++            str_begin(word),
++            first_n_unicode(word, config_->bos_max_word_length,
++                            bos_word_query_len));
++      }
++      if (bos_word_query_len == word_len) {
++        string bos_query = "^" + bos_word_query;
+         int num_results = db_->Lookup("", bos_query, matches);
+         for (auto i = 0; i < num_results; ++i) {
+           if (matches[i].length == bos_query.length()) {

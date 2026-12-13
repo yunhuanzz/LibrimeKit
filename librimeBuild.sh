@@ -26,6 +26,32 @@ rm -rf ${RIME_ROOT}/librime/src/rime/lua && \
   cp -R ${RIME_ROOT}/librime/plugins/lua/src/* ${RIME_ROOT}/librime/src/rime/lua && \
   rm -rf ${RIME_ROOT}/librime/plugins/lua
 
+# librime-lua@master now uses std::filesystem::exists and an unqualified
+# `path` in types.cc, but includes neither <filesystem> nor the `path` alias
+# newer librime provides (it relied on a transitive include that no longer
+# exists). librime 1.8.5 provides neither, so patch the installed copy.
+# The fallback COMPAT specialization (instantiated with Deployer, whose dirs
+# are plain strings in 1.8.5) needs the include; the SFINAE-disabled
+# specialization still needs `path` to parse, hence the using-declaration.
+types_cc=${RIME_ROOT}/librime/src/rime/lua/types.cc
+grep -q '#include <filesystem>' "$types_cc" || \
+  perl -pi -e 's/#include <chrono>/#include <chrono>\n#include <filesystem>/' "$types_cc"
+grep -q 'using std::filesystem::path;' "$types_cc" || \
+  perl -pi -e 's/^using namespace rime;$/using namespace rime;\nusing std::filesystem::path;/' "$types_cc"
+
+# C++17 side effect (run #39): the plugin's optional.h switches to
+# `using std::optional;` at C++17, while `using namespace rime;` still
+# brings in rime::optional (boost::optional). A bare `optional<...>` is
+# then ambiguous (types_ext.cc:272: `reference to 'optional' is ambiguous`).
+# The plugin's own C++17 design means std::optional (optional.h includes
+# luatype_std_optional.h at C++17), so qualify every bare use in the
+# plugin's top-level sources. The regex only matches unqualified
+# `optional<` (never std::/boost::/rime::optional, never the
+# using-declarations in optional.h which have no `<`), so it is
+# idempotent and a no-op where the name already resolved to std.
+perl -pi -e 's/(?<![\w:])optional</std::optional</g' \
+  ${RIME_ROOT}/librime/src/rime/lua/*.cc ${RIME_ROOT}/librime/src/rime/lua/*.h
+
 # fetch vendored lua 5.4 interpreter. The plugin's own CMakeLists would use
 # thirdparty/lua5.4, but this inline build globs src/rime/lua/lib/lua/ for
 # the interpreter sources (see src/CMakeLists.txt below). Without it,
@@ -55,6 +81,28 @@ rm -rf ${RIME_ROOT}/librime/src/rime/octagram && \
 # 1.8.5 has neither (MappedFile takes string, accessor is file_name()).
 # Minimal compat shim, upstream files only, no behavior change.
 patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/gram_db-1.8.5-compat.patch
+
+# Step 1 (root-cause): output-only hit compression in octagram
+# (Grammar::QueryCompressed; beam Query stays raw). Disabled by
+# default (grammar/collocation_scale_cap unset = 0): measured to
+# break the 脑子里全是你 anchor at every useful strength with the
+# current gram, so it ships inert until the gram rebuild.
+patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-output-compression.patch
+
+# Step 3 (root-cause): char-bigram backoff, BOS sentence-initial prior,
+# word-cohesion backoff on bare "!" keys, lines_per_last_word knob.
+# All config-gated (grammar/char_backoff_alpha, grammar/bos_alpha,
+# grammar/cohesion_alpha, grammar/lines_per_last_word), inert by
+# default; Hamster enables BOS 0.9 + cohesion 1.5 with the Step-3 gram.
+patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-step3.patch
+
+# Step 4/4b/4c (build-73): BOS word-length cap (grammar/bos_max_word_length),
+# beam diversity + emission prefix/head caps (grammar/diverse_head_slot,
+# grammar/prefix_cap, grammar/head_cap). All config-gated, inert by
+# default; Hamster enables bos_max 8 + prefix_cap 3 + head_cap 5 +
+# bos_alpha 0.8 with the h7 gram. (full_word_weak_exempt experiment
+# dropped at ship time per step4 report.)
+patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-step4.patch
   
 # TODO: begin 改写文件内容
 cat << "MODULE" | tee ${RIME_ROOT}/librime/src/rime/core_module.cc
@@ -287,6 +335,13 @@ aux_source_directory(rime/lever rime_levers_src)
 aux_source_directory(rime/lua rime_lua_src)
 aux_source_directory(rime/lua/lib rime_lua_lib_src)
 aux_source_directory(rime/lua/lib/lua rime_lua_lib_lua_src)
+# iOS has no system(): the vendored lua 5.4 loslib.c calls it via l_system,
+# and the iOS SDK marks system() unavailable (run #41). Lua's own loslib.c
+# already handles LUA_USE_IOS (os.execute becomes a stub returning -1).
+# Scope it to loslib.c only: the other vendored lua files compiled fine
+# in #41 without it, exactly as in the v0.1.0 build (whose librime.a
+# contains loslib.o), so nothing else changes.
+set_source_files_properties(rime/lua/lib/lua/loslib.c PROPERTIES COMPILE_DEFINITIONS LUA_USE_IOS)
 aux_source_directory(rime/octagram rime_octagram_src)
 if(rime_plugins_library)
   aux_source_directory(../plugins rime_plugins_src)
