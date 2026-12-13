@@ -95,6 +95,14 @@ patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-outp
 # grammar/cohesion_alpha, grammar/lines_per_last_word), inert by
 # default; Hamster enables BOS 0.9 + cohesion 1.5 with the Step-3 gram.
 patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-step3.patch
+
+# Step 4/4b/4c (build-73): BOS word-length cap (grammar/bos_max_word_length),
+# beam diversity + emission prefix/head caps (grammar/diverse_head_slot,
+# grammar/prefix_cap, grammar/head_cap). All config-gated, inert by
+# default; Hamster enables bos_max 8 + prefix_cap 3 + head_cap 5 +
+# bos_alpha 0.8 with the h7 gram. (full_word_weak_exempt experiment
+# dropped at ship time per step4 report.)
+patch -d ${RIME_ROOT}/librime/src/rime/octagram -p1 < ${RIME_ROOT}/octagram-step4.patch
   
 # TODO: begin 改写文件内容
 cat << "MODULE" | tee ${RIME_ROOT}/librime/src/rime/core_module.cc

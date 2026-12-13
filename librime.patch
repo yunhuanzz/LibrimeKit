@@ -2211,10 +2211,10 @@ index 062fb690..43d28855 100644
  };
  
 diff --git a/src/rime/gear/grammar.h b/src/rime/gear/grammar.h
-index 9d545ed7..f3d0c026 100644
+index 9d545ed7..4d073180 100644
 --- a/src/rime/gear/grammar.h
 +++ b/src/rime/gear/grammar.h
-@@ -15,6 +15,23 @@ class Grammar : public Class<Grammar, Config*> {
+@@ -15,6 +15,48 @@ class Grammar : public Class<Grammar, Config*> {
                         const string& word,
                         bool is_rear) = 0;
  
@@ -2235,11 +2235,36 @@ index 9d545ed7..f3d0c026 100644
 +  // config so the 3->4 experiment runs without a rebuild.
 +  virtual size_t lines_per_last_word() const { return 3; }
 +
++  // Step 4 (root-cause): beam diversity. When true, Poet keeps,
++  // per last word, one extra line whose first word differs from
++  // every kept line's first word, and extends up to two such
++  // head-diverse lines per state beyond the top-7 window. Guards
++  // against a single head family monopolizing a last-word slot
++  // and executing a correct line whose head merely scores lower
++  // (2026-12-07 long-sentence case: three 是-head 打字 lines
++  // filled the cap and killed 我试一下现在打字).
++  virtual bool diverse_head_slot() const { return false; }
++
++  // Step 4 (root-cause): emission prefix cap. Max sentences
++  // sharing the same all-but-last-word prefix in Poet's output
++  // (0 = off). Symmetric to the suffix dedup; stops tail-variant
++  // floods （卡不卡/辣不辣/拉不拉...) from filling the candidate
++  // list while head variants never surface.
++  virtual size_t prefix_cap() const { return 0; }
++
++  // Step 4c (root-cause): emission head cap. Max sentences
++  // sharing the same first word in Poet's output (0 = off).
++  // Mirror of prefix_cap on the head side: stops one head
++  // family's compositions （升笑吧/升小吧/升校霸...) from
++  // flooding the candidate list ahead of a real word with a
++  // different head （生效吧）.
++  virtual size_t head_cap() const { return 0; }
++
    inline static double Evaluate(const string& context,
                                  const string& entry_text,
                                  double entry_weight,
 diff --git a/src/rime/gear/poet.cc b/src/rime/gear/poet.cc
-index 7cf9ce17..c4551959 100644
+index 7cf9ce17..320346d3 100644
 --- a/src/rime/gear/poet.cc
 +++ b/src/rime/gear/poet.cc
 @@ -7,7 +7,11 @@
@@ -2254,7 +2279,7 @@ index 7cf9ce17..c4551959 100644
  #include <rime/candidate.h>
  #include <rime/config.h>
  #include <rime/dict/vocabulary.h>
-@@ -109,21 +113,36 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
+@@ -109,61 +113,184 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
    return false;
  }
  
@@ -2300,7 +2325,17 @@ index 7cf9ce17..c4551959 100644
    }
    return top;
  }
-@@ -133,10 +152,16 @@ using UpdateLineCandidate = function<void (const Line& candidate)>;
+ 
+ using UpdateLineCandidate = function<void (const Line& candidate)>;
+ 
++// Step 4 (root-cause): first component word of a line ("" if none).
++static string line_first_word(const Line& line) {
++  for (const auto* c : line.components()) {
++    if (c->entry) return c->entry->text;
++  }
++  return "";
++}
++
  struct BeamSearch {
    using State = LineCandidates;
  
@@ -2318,22 +2353,104 @@ index 7cf9ce17..c4551959 100644
    }
  
    static void ForEachCandidate(const State& state,
-@@ -149,21 +174,39 @@ struct BeamSearch {
+                                Poet::Compare compare,
+-                               UpdateLineCandidate update) {
++                               UpdateLineCandidate update,
++                               bool diverse_head_slot = false) {
+     auto top_candidates =
+         find_top_candidates<kMaxLineCandidates>(state, compare);
+     for (const auto* candidate : top_candidates) {
+       update(*candidate);
      }
++    if (!diverse_head_slot) return;
++    // Step 4: also extend up to two best lines whose first word
++    // is absent from the top window's first words, so a diverse
++    // line kept by UpdateLine's rescue slot is actually extended
++    // instead of dying unextended below the top-7 cut.
++    vector<string> seen_first;
++    for (const auto* c : top_candidates)
++      seen_first.push_back(line_first_word(*c));
++    vector<const Line*> extra;
++    for (const auto& kv : state) {
++      for (const auto& line : kv.second) {
++        bool in_top = false;
++        for (const auto* c : top_candidates)
++          if (c == &line) { in_top = true; break; }
++        if (in_top) continue;
++        string fw = line_first_word(line);
++        bool seen = false;
++        for (const auto& f : seen_first)
++          if (f == fw) { seen = true; break; }
++        if (!seen) extra.push_back(&line);
++      }
++    }
++    std::sort(extra.begin(), extra.end(),
++              [&](const Line* a, const Line* b) {
++                return compare(*b, *a);
++              });
++    size_t added = 0;
++    vector<string> added_first;
++    for (const auto* line : extra) {
++      if (added >= 2) break;
++      string fw = line_first_word(*line);
++      bool dup = false;
++      for (const auto& f : added_first)
++        if (f == fw) { dup = true; break; }
++      if (dup) continue;
++      added_first.push_back(fw);
++      update(*line);
++      ++added;
++    }
    }
  
 -  static Line& BestLineToUpdate(State& state, const Line& new_line) {
 -    const auto& key = new_line.last_word();
 -    return state[key];
 +  static void UpdateLine(State& state, const Line& new_line,
-+                         Poet::Compare compare, size_t lines_cap) {
++                         Poet::Compare compare, size_t lines_cap,
++                         bool diverse_head_slot = false) {
 +    auto& lines = state[new_line.last_word()];
 +    // insert keeping descending order, cap at lines_cap
 +    auto pos = lines.begin();
 +    while (pos != lines.end() && !compare(*pos, new_line)) ++pos;
-+    if (pos == lines.end() && lines.size() >= lines_cap) return;
-+    lines.insert(pos, new_line);
-+    if (lines.size() > lines_cap) lines.pop_back();
++    if (!diverse_head_slot) {
++      if (pos == lines.end() && lines.size() >= lines_cap) return;
++      lines.insert(pos, new_line);
++      if (lines.size() > lines_cap) lines.pop_back();
++      return;
++    }
++    // Step 4 (B2): head-diverse eviction. The group still holds
++    // lines_cap lines, but overflow evicts the weakest line of
++    // the largest first-word family instead of the weakest line
++    // overall, so one head family cannot monopolize the group
++    // and execute the only representative of another head
++    // (2026-12-07: three 我是-head 打字 lines filled the cap and
++    // killed 我试一下现在打字 at pos 21). A new line weaker than
++    // every kept line is still admitted when its first word is
++    // new to the group and some family holds >= 2 slots.
++    if (pos == lines.end() && lines.size() >= lines_cap) {
++      string fw = line_first_word(new_line);
++      hash_map<string, size_t> fam;
++      for (const auto& kept : lines) fam[line_first_word(kept)] += 1;
++      if (fam.count(fw)) return;
++      size_t largest = 0;
++      for (const auto& kv : fam) largest = std::max(largest, kv.second);
++      if (largest < 2) return;
++      lines.push_back(new_line);
++    } else {
++      lines.insert(pos, new_line);
++    }
++    while (lines.size() > lines_cap) {
++      hash_map<string, size_t> fam;
++      for (const auto& kept : lines) fam[line_first_word(kept)] += 1;
++      // evict weakest line belonging to a family of size >= 2
++      auto victim = lines.end();
++      for (auto it = lines.begin(); it != lines.end(); ++it) {
++        if (fam[line_first_word(*it)] >= 2) victim = it;  // last = weakest
++      }
++      if (victim == lines.end()) victim = std::prev(lines.end());
++      lines.erase(victim);
++    }
    }
  
    static const Line& BestLineInState(const State& final_state,
@@ -2364,14 +2481,21 @@ index 7cf9ce17..c4551959 100644
  };
  
  struct DynamicProgramming {
-@@ -179,22 +222,35 @@ struct DynamicProgramming {
+@@ -175,26 +302,45 @@ struct DynamicProgramming {
+ 
+   static void ForEachCandidate(const State& state,
+                                Poet::Compare compare,
+-                               UpdateLineCandidate update) {
++                               UpdateLineCandidate update,
++                               bool /*diverse_head_slot*/ = false) {
      update(state);
    }
  
 -  static Line& BestLineToUpdate(State& state, const Line& new_line) {
 -    return state;
 +  static void UpdateLine(State& state, const Line& new_line,
-+                         Poet::Compare compare, size_t /*lines_cap*/) {
++                         Poet::Compare compare, size_t /*lines_cap*/,
++                         bool /*diverse_head_slot*/ = false) {
 +    if (state.empty() || compare(state, new_line)) state = new_line;
    }
  
@@ -2402,20 +2526,24 @@ index 7cf9ce17..c4551959 100644
    Strategy::Initiate(states[0]);
 +  const size_t lines_cap =
 +      grammar_ ? grammar_->lines_per_last_word() : kLinesPerLastWord;
++  const bool diverse_head_slot =
++      grammar_ ? grammar_->diverse_head_slot() : false;
++  const size_t prefix_cap = grammar_ ? grammar_->prefix_cap() : 0;
++  const size_t head_cap = grammar_ ? grammar_->head_cap() : 0;
    for (const auto& sv : graph) {
      size_t start_pos = sv.first;
      if (states.find(start_pos) == states.end())
-@@ -202,7 +258,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -202,7 +348,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
      DLOG(INFO) << "start pos: " << start_pos;
      const auto& source_state = states[start_pos];
      const auto update =
 -        [this, &states, &sv, start_pos, total_length, &preceding_text]
 +        [this, &states, &sv, start_pos, total_length, &preceding_text,
-+         &extension_cost, lines_cap]
++         &extension_cost, lines_cap, diverse_head_slot]
          (const Line& candidate) {
            for (const auto& ev : sv.second) {
              size_t end_pos = ev.first;
-@@ -216,45 +273,188 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
+@@ -216,45 +363,279 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
              for (const auto& entry : entries) {
                const string& context =
                    candidate.empty() ? preceding_text : candidate.context();
@@ -2446,11 +2574,59 @@ index 7cf9ce17..c4551959 100644
 +                         << " with text: ..." << new_line.last_word()
 +                         << " weight: " << new_line.weight;
 +              Strategy::UpdateLine(target_state, new_line, compare_,
-+                                   lines_cap);
++                                   lines_cap, diverse_head_slot);
              }
            }
          };
-     Strategy::ForEachCandidate(source_state, compare_, update);
+-    Strategy::ForEachCandidate(source_state, compare_, update);
++    Strategy::ForEachCandidate(source_state, compare_, update,
++                               diverse_head_slot);
++  }
++  // POET-DEBUG (env RIME_POET_DEBUG=1): dump graph edges and every
++  // beam state so offline analysis can see which lines survive.
++  // (Step-4 diagnosis port from librime-r19tree; debug-only.)
++  if (std::getenv("RIME_POET_DEBUG")) {
++    std::fprintf(stderr, "POETDBG total_length=%zu preceding=[%s] strategy=%s grammar=%p\n",
++                 total_length, preceding_text.c_str(),
++                 std::is_same_v<Strategy, BeamSearch> ? "beam" : "dp",
++                 (void*)grammar_.get());
++    for (const auto& sv : graph) {
++      for (const auto& ev : sv.second) {
++        std::fprintf(stderr, "POETDBG edge %d->%d:", sv.first, ev.first);
++        for (const auto& e : ev.second)
++          std::fprintf(stderr, " [%s w=%.1f]", e->text.c_str(), e->weight);
++        std::fprintf(stderr, "\n");
++      }
++    }
++    auto line_text = [](const Line& ln) {
++      string t;
++      for (const auto* c : ln.components()) {
++        if (!c->entry) continue;
++        if (!t.empty()) t += "|";
++        t += c->entry->text;
++      }
++      return t;
++    };
++    if constexpr (std::is_same_v<Strategy, BeamSearch>) {
++    for (const auto& st : states) {
++      vector<const Line*> lines;
++      for (const auto& kv : st.second)
++        for (const auto& ln : kv.second) lines.push_back(&ln);
++      std::sort(lines.begin(), lines.end(),
++                [this](const Line* a, const Line* b) {
++                  return compare_(*b, *a);
++                });
++      std::fprintf(stderr, "POETDBG state pos=%d n=%zu\n", st.first,
++                   lines.size());
++      int rank = 0;
++      for (const auto* ln : lines) {
++        ++rank;
++        std::fprintf(stderr, "POETDBG  #%d w=%.2f last=[%s] text=[%s]\n",
++                     rank, ln->weight, ln->last_word().c_str(),
++                     line_text(*ln).c_str());
++      }
++    }
++    }
    }
    auto found = states.find(total_length);
 -  if (found == states.end() || found->second.empty())
@@ -2498,6 +2674,8 @@ index 7cf9ce17..c4551959 100644
 +  vector<an<Sentence>> sentences;
 +  vector<string> seen_texts;
 +  hash_map<string, SuffixState> suffix_states;
++  hash_map<string, size_t> prefix_counts;
++  hash_map<string, size_t> head_counts;
 +  for (const Line* line :
 +       Strategy::TopLinesInState(found->second, compare_,
 +                                 max_sentences * 8)) {
@@ -2516,6 +2694,30 @@ index 7cf9ce17..c4551959 100644
 +      }
 +      if (!suffix_key.empty()) suffix_key += "|";
 +      suffix_key += c->entry->text;
++    }
++    // Step 4: prefix cap (all components except the last). Lines
++    // beyond the cap for an already-emitted prefix are skipped so
++    // tail variants cannot flood the sentence budget.
++    if (prefix_cap > 0) {
++      string prefix_key;
++      const auto& comps = line->components();
++      size_t ncomp = 0;
++      for (const auto* c : comps) if (c->entry) ++ncomp;
++      size_t seen_comp = 0;
++      for (const auto* c : comps) {
++        if (!c->entry) continue;
++        ++seen_comp;
++        if (seen_comp >= ncomp) break;
++        if (!prefix_key.empty()) prefix_key += "|";
++        prefix_key += c->entry->text;
++      }
++      if (prefix_counts[prefix_key] >= prefix_cap) continue;
++    }
++    // Step 4c: head cap (first word). Lines beyond the cap for
++    // an already-emitted first word are skipped so one head
++    // family's compositions cannot flood the sentence budget.
++    if (head_cap > 0 && first_entry) {
++      if (head_counts[first_entry->text] >= head_cap) continue;
 +    }
 +    auto& suffix_state = suffix_states[suffix_key];
 +    bool eligible = false;
@@ -2560,9 +2762,28 @@ index 7cf9ce17..c4551959 100644
 +      }
 +      suffix_state.runner_up_available = true;
 +    }
++    if (prefix_cap > 0) {
++      string prefix_key;
++      const auto& comps = line->components();
++      size_t ncomp = 0;
++      for (const auto* c : comps) if (c->entry) ++ncomp;
++      size_t seen_comp = 0;
++      for (const auto* c : comps) {
++        if (!c->entry) continue;
++        ++seen_comp;
++        if (seen_comp >= ncomp) break;
++        if (!prefix_key.empty()) prefix_key += "|";
++        prefix_key += c->entry->text;
++      }
++      prefix_counts[prefix_key] += 1;
++    }
++    if (head_cap > 0 && first_entry) {
++      head_counts[first_entry->text] += 1;
++    }
 +    sentences.push_back(sentence);
 +    if (sentences.size() >= max_sentences) break;
-+  }
+   }
+-  return sentence;
 +  // Step 1 (root-cause): output-only hit compression. The beam
 +  // above scored with raw grammar scores, so which sentences
 +  // exist is unchanged; only their final ranking uses compressed
@@ -2591,8 +2812,7 @@ index 7cf9ce17..c4551959 100644
 +                     [](const an<Sentence>& a, const an<Sentence>& b) {
 +                       return a->weight() > b->weight();
 +                     });
-   }
--  return sentence;
++  }
 +  return sentences;
 +}
 +
@@ -2681,7 +2901,7 @@ index c9cc822e..ce3c2430 100644
    const Language* language_;
    the<Grammar> grammar_;
 diff --git a/src/rime/gear/script_translator.cc b/src/rime/gear/script_translator.cc
-index e220aed9..9ac9df9b 100644
+index e220aed9..efa0007c 100644
 --- a/src/rime/gear/script_translator.cc
 +++ b/src/rime/gear/script_translator.cc
 @@ -7,10 +7,15 @@
@@ -2939,8 +3159,17 @@ index e220aed9..9ac9df9b 100644
  
   protected:
    ScriptTranslator* translator_;
-@@ -126,8 +347,11 @@ class ScriptTranslation : public Translation {
+@@ -124,10 +345,20 @@ class ScriptTranslation : public Translation {
+   bool CheckEmpty();
+   bool IsNormalSpelling() const;
    void PrepareCandidate();
++  // Step 4b: emission precedence between the user-phrase bucket and
++  // the dict-phrase bucket. Longer span first; at equal span the
++  // user bucket wins (personalization), except when
++  // user_abbrev_demote is on and the user head is
++  // abbreviation-matched while the dict head is exact -- then the
++  // exact dict reading ranks first (736: 人 before a learned 省得你).
++  bool UserBucketFirst(size_t user_len, size_t dict_len);
    template <class QueryResult>
    void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
 -                     const an<QueryResult>& query_result);
@@ -2953,7 +3182,7 @@ index e220aed9..9ac9df9b 100644
  
    ScriptTranslator* translator_;
    Poet* poet_;
-@@ -136,7 +360,14 @@ class ScriptTranslation : public Translation {
+@@ -136,7 +367,14 @@ class ScriptTranslation : public Translation {
  
    an<DictEntryCollector> phrase_;
    an<UserDictEntryCollector> user_phrase_;
@@ -2969,7 +3198,7 @@ index e220aed9..9ac9df9b 100644
  
    an<Phrase> candidate_ = nullptr;
  
-@@ -245,9 +476,108 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
+@@ -245,9 +483,108 @@ bool ScriptTranslator::Memorize(const CommitEntry& commit_entry) {
      }
    }
    user_dict_->UpdateEntry(commit_entry, 1);
@@ -3078,7 +3307,7 @@ index e220aed9..9ac9df9b 100644
  // ScriptSyllabifier implementation
  
  Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
-@@ -273,6 +603,20 @@ Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
+@@ -273,6 +610,20 @@ Spans ScriptSyllabifier::Syllabify(const Phrase* phrase) {
  }
  
  size_t ScriptSyllabifier::BuildSyllableGraph(Prism& prism) {
@@ -3099,7 +3328,7 @@ index e220aed9..9ac9df9b 100644
    return (size_t)syllabifier_.BuildSyllableGraph(input_,
                                                   prism,
                                                   &syllable_graph_);
-@@ -316,6 +660,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
+@@ -316,6 +667,286 @@ bool ScriptSyllabifier::IsCandidateCorrection(const rime::Phrase &cand) const {
    return false;
  }
  
@@ -3386,7 +3615,7 @@ index e220aed9..9ac9df9b 100644
  string ScriptSyllabifier::GetPreeditString(const Phrase& cand) const {
    const auto& delimiters = translator_->delimiters();
    std::stack<size_t> lengths;
-@@ -368,14 +992,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+@@ -368,14 +999,49 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
    if (!phrase_ && !user_phrase_)
      return false;
    // make sentences when there is no exact-matching phrase candidate
@@ -3439,7 +3668,7 @@ index e220aed9..9ac9df9b 100644
    }
  
    if (phrase_)
-@@ -391,9 +1050,9 @@ bool ScriptTranslation::Next() {
+@@ -391,9 +1057,9 @@ bool ScriptTranslation::Next() {
      is_correction = false;
      if (exhausted())
        return false;
@@ -3452,7 +3681,61 @@ index e220aed9..9ac9df9b 100644
      }
      int user_phrase_code_length = 0;
      if (user_phrase_ && user_phrase_iter_ != user_phrase_->rend()) {
-@@ -464,47 +1123,106 @@ void ScriptTranslation::PrepareCandidate() {
+@@ -403,8 +1069,7 @@ bool ScriptTranslation::Next() {
+     if (phrase_ && phrase_iter_ != phrase_->rend()) {
+       phrase_code_length = phrase_iter_->first;
+     }
+-    if (user_phrase_code_length > 0 &&
+-        user_phrase_code_length >= phrase_code_length) {
++    if (UserBucketFirst(user_phrase_code_length, phrase_code_length)) {
+       UserDictEntryIterator& uter(user_phrase_iter_->second);
+       if (!uter.Next()) {
+         ++user_phrase_iter_;
+@@ -433,6 +1098,43 @@ bool ScriptTranslation::Next() {
+   return !CheckEmpty();
+ }
+ 
++bool ScriptTranslation::UserBucketFirst(size_t user_len, size_t dict_len) {
++  if (user_len == 0)
++    return false;
++  if (dict_len == 0)
++    return true;
++  if (user_len != dict_len)
++    return user_len > dict_len;
++  if (!translator_->user_abbrev_demote())
++    return true;
++  const auto& u = user_phrase_iter_->second.Peek();
++  const auto& d = phrase_iter_->second.Peek();
++  if (!u || !d)
++    return true;
++  auto any_shortened = [this](const Code& code, size_t len) {
++    auto flags = syllabifier_->ShortenedSyllableFlags(code, 0, len);
++    for (char f : flags)
++      if (f)
++        return true;
++    return false;
++  };
++  if (!any_shortened(u->code, user_len))
++    return true;
++  // Abbreviation-matched user head: exact dict readings of the same
++  // span rank first. The dict bucket is weight-ordered, so exact
++  // and abbreviated entries interleave; scan ahead (bounded) for
++  // any remaining exact entry instead of only checking the head.
++  DictEntryIterator scan = phrase_iter_->second;
++  for (int scanned = 0; scanned < 64 && !scan.exhausted(); ++scanned) {
++    const auto& e = scan.Peek();
++    if (e && !any_shortened(e->code, dict_len))
++      return false;
++    if (!scan.Next())
++      break;
++  }
++  return true;
++}
++
+ bool ScriptTranslation::IsNormalSpelling() const {
+   const auto& syllable_graph = syllabifier_->syllable_graph();
+   return !syllable_graph.vertices.empty() &&
+@@ -464,47 +1166,119 @@ void ScriptTranslation::PrepareCandidate() {
      candidate_ = nullptr;
      return;
    }
@@ -3522,8 +3805,7 @@ index e220aed9..9ac9df9b 100644
 +    if (phrase_ && phrase_iter_ != phrase_->rend()) {
 +      phrase_code_length = phrase_iter_->first;
 +    }
-+    if (user_phrase_code_length > 0 &&
-+        user_phrase_code_length >= phrase_code_length) {
++    if (UserBucketFirst(user_phrase_code_length, phrase_code_length)) {
 +      UserDictEntryIterator& uter = user_phrase_iter_->second;
 +      const auto& entry = uter.Peek();
 +      DLOG(INFO) << "user phrase '" << entry->text
@@ -3533,7 +3815,21 @@ index e220aed9..9ac9df9b 100644
 +                         start_,
 +                         start_ + user_phrase_code_length,
 +                         entry);
-+      cand->set_quality(std::exp(entry->weight) +
++      // Step 4b: with user_abbrev_demote on, an abbreviation-matched
++      // user phrase pays the same per-shortened-syllable quality
++      // penalty as a dict phrase (bucket precedence above already
++      // ranks it below exact dict readings of the same span).
++      double user_penalty = 0.0;
++      if (translator_->user_abbrev_demote()) {
++        auto flags = syllabifier_->ShortenedSyllableFlags(
++            entry->code, 0, user_phrase_code_length);
++        size_t shortened = 0;
++        for (char f : flags)
++          if (f)
++            ++shortened;
++        user_penalty = kQualityPenaltyPerShortened * shortened;
++      }
++      cand->set_quality(std::exp(entry->weight - user_penalty) +
 +                       translator_->initial_quality() +
 +                       (IsNormalSpelling() ? 0.5 : -0.5));
 +    }
@@ -3597,7 +3893,7 @@ index e220aed9..9ac9df9b 100644
    }
    candidate_ = cand;
  }
-@@ -518,45 +1236,247 @@ bool ScriptTranslation::CheckEmpty() {
+@@ -518,45 +1292,260 @@ bool ScriptTranslation::CheckEmpty() {
  template <class QueryResult>
  void ScriptTranslation::EnrollEntries(
      map<int, DictEntryList>& entries_by_end_pos,
@@ -3828,11 +4124,24 @@ index e220aed9..9ac9df9b 100644
 +    // 脑子里全是泥 back to #1, 7 leaves 现在打字的体验 invisible.
 +    // Step 3: configurable (translator/word_penalty); default 10.
 +    const double kWordPenalty = translator_->word_penalty();
++    // Step 4b: a learned multi-syllable user phrase pays the
++    // per-word penalty once where the dict path pays it per word,
++    // so one accidental commit can hijack a sentence head by
++    // word-count arbitrage (learned 呢还有钱用 beats 你还有|钱|用
++    // despite the BOS gram gap). Charge user-entry edges an extra
++    // word_penalty * factor per syllable beyond the first, so
++    // personalization wins by evidence, not by span economy.
++    // factor 0 (default) preserves current behavior.
++    const double user_edge_cost =
++        (entry.commit_count > 0 && entry.code.size() > 1)
++            ? -kWordPenalty * translator_->user_edge_lambda_factor() *
++                  static_cast<double>(entry.code.size() - 1)
++            : 0.0;
 +    auto it = shortened_flags.find(&entry);
 +    if (it == shortened_flags.end())
-+      return -kWordPenalty;
++      return -kWordPenalty + user_edge_cost;
 +    const auto& flags = it->second;
-+    double cost = -kWordPenalty;
++    double cost = -kWordPenalty + user_edge_cost;
 +    for (size_t i = 0; i < flags.size(); ++i) {
 +      if (!flags[i])
 +        continue;
@@ -3937,10 +4246,10 @@ index a681a114..6a6212f7 100644
  
  }  // namespace rime
 diff --git a/src/rime/gear/translator_commons.cc b/src/rime/gear/translator_commons.cc
-index ba3635c3..c24ed3d0 100644
+index ba3635c3..34259f05 100644
 --- a/src/rime/gear/translator_commons.cc
 +++ b/src/rime/gear/translator_commons.cc
-@@ -125,6 +125,16 @@ TranslatorOptions::TranslatorOptions(const Ticket& ticket) {
+@@ -125,6 +125,20 @@ TranslatorOptions::TranslatorOptions(const Ticket& ticket) {
                      &strict_spelling_);
      config->GetDouble(ticket.name_space + "/initial_quality",
                        &initial_quality_);
@@ -3954,14 +4263,18 @@ index ba3635c3..c24ed3d0 100644
 +                   &exact_enrollment_cap_);
 +    config->GetInt(ticket.name_space + "/exact_scan_limit",
 +                   &exact_scan_limit_);
++    config->GetBool(ticket.name_space + "/user_abbrev_demote",
++                    &user_abbrev_demote_);
++    config->GetDouble(ticket.name_space + "/user_edge_lambda_factor",
++                      &user_edge_lambda_factor_);
      preedit_formatter_.Load(
          config->GetList(ticket.name_space + "/preedit_format"));
      comment_formatter_.Load(
 diff --git a/src/rime/gear/translator_commons.h b/src/rime/gear/translator_commons.h
-index de614fdf..48b8b0d7 100644
+index de614fdf..044642dc 100644
 --- a/src/rime/gear/translator_commons.h
 +++ b/src/rime/gear/translator_commons.h
-@@ -164,6 +164,22 @@ class TranslatorOptions {
+@@ -164,6 +164,37 @@ class TranslatorOptions {
    void set_strict_spelling(bool is_strict) { strict_spelling_ = is_strict; }
    double initial_quality() const { return initial_quality_; }
    void set_initial_quality(double quality) { initial_quality_ = quality; }
@@ -3981,10 +4294,25 @@ index de614fdf..48b8b0d7 100644
 +  double word_penalty() const { return word_penalty_; }
 +  int exact_enrollment_cap() const { return exact_enrollment_cap_; }
 +  int exact_scan_limit() const { return exact_scan_limit_; }
++  // Step 4b (userdb-hijack class, 2026-12-07): a single accidental
++  // commit can hijack future inputs -- an abbreviation-matched user
++  // phrase outranks the dominant exact reading on bare input
++  // (736 -> 省得你 over 人), and a learned multi-syllable user phrase
++  // wins sentence heads by word-count arbitrage (one user edge pays
++  // the per-word penalty once where the dict path pays per word).
++  // user_abbrev_demote: abbreviation-matched user phrases rank below
++  // exact dict phrases of the same span and pay the shortened
++  // penalty in quality. user_edge_lambda_factor: user-entry edges in
++  // Poet pay word_penalty * factor per extra syllable beyond the
++  // first. Both default off (current behavior).
++  bool user_abbrev_demote() const { return user_abbrev_demote_; }
++  double user_edge_lambda_factor() const {
++    return user_edge_lambda_factor_;
++  }
    Projection& preedit_formatter() { return preedit_formatter_; }
    Projection& comment_formatter() { return comment_formatter_; }
  
-@@ -174,6 +190,10 @@ class TranslatorOptions {
+@@ -174,6 +205,12 @@ class TranslatorOptions {
    bool enable_completion_ = true;
    bool strict_spelling_ = false;
    double initial_quality_ = 0.;
@@ -3992,6 +4320,8 @@ index de614fdf..48b8b0d7 100644
 +  double word_penalty_ = 10.0;
 +  int exact_enrollment_cap_ = 7;
 +  int exact_scan_limit_ = 22;
++  bool user_abbrev_demote_ = false;
++  double user_edge_lambda_factor_ = 0.0;
    Projection preedit_formatter_;
    Projection comment_formatter_;
    Patterns user_dict_disabling_patterns_;
