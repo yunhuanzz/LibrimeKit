@@ -4855,3 +4855,37 @@ index f80d9b65..fd41cbce 100644
 +
 +ios/%:
 +	RIME_IOS_CROSS_COMPILING=true RIME_CMAKE_FLAGS='$(IOS_CROSS_COMPILE_CMAKE_FLAGS)' make -f xcode.mk $(@:ios/%=%)
+diff --git a/src/rime/gear/script_translator.cc b/src/rime/gear/script_translator.cc
+--- a/src/rime/gear/script_translator.cc
++++ b/src/rime/gear/script_translator.cc
+@@ -1270,6 +1270,30 @@
+         cand = nullptr;
+         continue;
+       }
++      // Deceptive partial (fake-complete, 2026-12-21 offline arm,
++      // rig 813: failures 30->30, broke 0, top5 fake slots 213->45):
++      // last syllable matched by a shortened spelling while input tail
++      // remains unconsumed (t9 zuo'bu'wan -> zuo bu zhu, tail "26").
++      // When a full-coverage bucket exists, skip it from the direct
++      // list; it stays reachable by deleting the tail / abbrev input.
++      // User phrases take the branch above and are never skipped.
++      {
++        const size_t interpreted =
++            syllabifier_->syllable_graph().interpreted_length;
++        const bool deceptive_partial =
++            shortened_flags.size() >= 2 && shortened_flags.back() &&
++            phrase_code_length < interpreted;
++        const bool full_bucket_exists =
++            phrase_ && !phrase_->empty() &&
++            phrase_->rbegin()->first >= interpreted;
++        if (deceptive_partial && full_bucket_exists) {
++          if (!iter.Next()) {
++            ++phrase_iter_;
++          }
++          cand = nullptr;
++          continue;
++        }
++      }
+       cand->set_quality(std::exp(entry->weight -
+                                  kQualityPenaltyPerShortened *
+                                      shortened_count) +
