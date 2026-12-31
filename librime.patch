@@ -1583,10 +1583,20 @@ index d624f020..07fb268f 100644
    CommitHistory commit_history_;
    map<string, bool> options_;
 diff --git a/src/rime/dict/table.cc b/src/rime/dict/table.cc
-index 5d195392..c9972fad 100644
+index 5d19539..c36d27c 100644
 --- a/src/rime/dict/table.cc
 +++ b/src/rime/dict/table.cc
-@@ -82,6 +82,24 @@ TableAccessor::TableAccessor(const Code& index_code,
+@@ -7,7 +7,9 @@
+ #include <cfloat>
+ #include <cstring>
+ #include <algorithm>
++#include <mutex>
+ #include <queue>
++#include <unordered_set>
+ #include <utility>
+ #include <rime/common.h>
+ #include <rime/algo/syllabifier.h>
+@@ -82,6 +84,24 @@ TableAccessor::TableAccessor(const Code& index_code,
        credibility_(credibility) {
  }
  
@@ -1611,7 +1621,65 @@ index 5d195392..c9972fad 100644
  bool TableAccessor::exhausted() const {
    if (entries_ || long_entries_) {
      return !(size_ - cursor_);
-@@ -595,6 +613,77 @@ TableAccessor Table::QueryPhrases(const Code& code) {
+@@ -289,15 +309,57 @@ bool Table::OnLoad() {
+   return true;
+ }
+ 
++namespace {
++
++std::mutex& TableRegistryMutex() {
++  static auto* mutex = new std::mutex();
++  return *mutex;
++}
++
++std::unordered_set<Table*>& LiveTables() {
++  static auto* tables = new std::unordered_set<Table*>();
++  return *tables;
++}
++
++void RegisterLiveTable(Table* table) {
++  std::lock_guard<std::mutex> lock(TableRegistryMutex());
++  LiveTables().insert(table);
++}
++
++void UnregisterLiveTable(Table* table) {
++  std::lock_guard<std::mutex> lock(TableRegistryMutex());
++  LiveTables().erase(table);
++}
++
++}  // namespace
++
+ Table::Table(const string& file_name) : MappedFile(file_name) {
++  RegisterLiveTable(this);
+ }
+ 
+ Table::~Table() {
++  UnregisterLiveTable(this);
++}
++
++void Table::ClearQueryStateCache() {
++  std::lock_guard<std::mutex> lock(query_state_cache_mutex_);
++  decltype(query_state_cache_cur_)().swap(query_state_cache_cur_);
++  decltype(query_state_cache_prev_)().swap(query_state_cache_prev_);
++  query_state_cache_cur_bytes_ = 0;
++  query_state_cache_prev_bytes_ = 0;
++}
++
++void Table::ClearAllQueryStateCaches() {
++  std::lock_guard<std::mutex> lock(TableRegistryMutex());
++  for (Table* table : LiveTables()) {
++    table->ClearQueryStateCache();
++  }
+ }
+ 
+ bool Table::Load() {
+   LOG(INFO) << "loading table file: " << file_name();
+ 
++  ClearQueryStateCache();
+   if (IsOpen())
+     Close();
+ 
+@@ -595,6 +657,77 @@ TableAccessor Table::QueryPhrases(const Code& code) {
    return query.Access(-1);
  }
  
@@ -1689,7 +1757,7 @@ index 5d195392..c9972fad 100644
  bool Table::Query(const SyllableGraph& syll_graph, size_t start_pos,
                    TableQueryResult* result) {
    if (!result ||
-@@ -602,39 +691,310 @@ bool Table::Query(const SyllableGraph& syll_graph, size_t start_pos,
+@@ -602,39 +735,311 @@ bool Table::Query(const SyllableGraph& syll_graph, size_t start_pos,
        start_pos >= syll_graph.interpreted_length)
      return false;
    result->clear();
@@ -1757,10 +1825,11 @@ index 5d195392..c9972fad 100644
 +  // keystroke reuses every state whose neighborhood is unchanged.
 +  // The depth-grouped merge reproduces the original BFS append
 +  // order exactly, so the result is identical.
++  std::lock_guard<std::mutex> cache_lock(query_state_cache_mutex_);
 +  if (query_state_cache_cur_bytes_ > kQueryStateCacheGenBytes) {
 +    query_state_cache_prev_ = std::move(query_state_cache_cur_);
 +    query_state_cache_prev_bytes_ = query_state_cache_cur_bytes_;
-+    query_state_cache_cur_.clear();
++    decltype(query_state_cache_cur_)().swap(query_state_cache_cur_);
 +    query_state_cache_cur_bytes_ = 0;
 +  }
 +  const uint64_t kB1 = 1099511628211ULL;
@@ -2027,18 +2096,19 @@ index 5d195392..c9972fad 100644
    return !result->empty();
  }
 diff --git a/src/rime/dict/table.h b/src/rime/dict/table.h
-index 3c14bddd..be20b78b 100644
+index 3c14bdd..86a2f9f 100644
 --- a/src/rime/dict/table.h
 +++ b/src/rime/dict/table.h
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
  #define RIME_TABLE_H_
  
  #include <cstring>
++#include <mutex>
 +#include <unordered_map>
  #include <darts.h>
  #include <rime/common.h>
  #include <rime/dict/mapped_file.h>
-@@ -107,6 +108,13 @@ class TableAccessor {
+@@ -107,6 +109,13 @@ class TableAccessor {
                  double credibility = 0.0);
    TableAccessor(const Code& index_code, const table::TailIndex* code_map,
                  double credibility = 0.0);
@@ -2052,7 +2122,7 @@ index 3c14bddd..be20b78b 100644
  
    RIME_API bool Next();
  
-@@ -117,6 +125,12 @@ class TableAccessor {
+@@ -117,6 +126,12 @@ class TableAccessor {
    const Code& index_code() const { return index_code_; }
    Code code() const;
    double credibility() const { return credibility_; }
@@ -2065,7 +2135,16 @@ index 3c14bddd..be20b78b 100644
  
   private:
    Code index_code_;
-@@ -184,6 +198,98 @@ class Table : public MappedFile {
+@@ -152,6 +167,8 @@ class Table : public MappedFile {
+                       size_t start_pos,
+                       TableQueryResult* result);
+   RIME_API string GetEntryText(const table::Entry& entry);
++  RIME_API void ClearQueryStateCache();
++  RIME_API static void ClearAllQueryStateCaches();
+ 
+   uint32_t dict_file_checksum() const;
+ 
+@@ -184,6 +201,100 @@ class Table : public MappedFile {
  
    the<StringTable> string_table_;
    the<StringTableBuilder> string_table_builder_;
@@ -2141,8 +2220,10 @@ index 3c14bddd..be20b78b 100644
 +  // Two generations bound memory: inserts go to the current map,
 +  // hits in the previous map are promoted, and rotation at Query
 +  // entry drops the older generation. Total cache memory stays
-+  // within roughly 2 * kQueryStateCacheGenBytes.
-+  static const size_t kQueryStateCacheGenBytes = 24 << 20;
++  // within roughly 2 * kQueryStateCacheGenBytes (6 MiB on iOS
++  // Keyboard Extension to prevent Jetsam kills, Wave 0 / P0-3).
++  static const size_t kQueryStateCacheGenBytes = 3 << 20;
++  mutable std::mutex query_state_cache_mutex_;
 +  mutable std::unordered_map<QueryStateKey, QueryStateExpansion,
 +                             QueryStateKeyHash>
 +      query_state_cache_cur_;
@@ -4352,10 +4433,18 @@ index e40bc6df..1ab29362 100644
        LOG(ERROR) << "error backing up file " << backup.string();
        ++failure;
 diff --git a/src/rime_api.cc b/src/rime_api.cc
-index 211b9f80..517146cc 100644
+index 211b9f8..3a0e13f 100644
 --- a/src/rime_api.cc
 +++ b/src/rime_api.cc
-@@ -213,6 +213,61 @@ RIME_API void RimeClearComposition(RimeSessionId session_id) {
+@@ -12,6 +12,7 @@
+ #include <rime/config.h>
+ #include <rime/context.h>
+ #include <rime/deployer.h>
++#include <rime/dict/table.h>
+ #include <rime/key_event.h>
+ #include <rime/menu.h>
+ #include <rime/module.h>
+@@ -213,6 +214,65 @@ RIME_API void RimeClearComposition(RimeSessionId session_id) {
    session->ClearComposition();
  }
  
@@ -4414,24 +4503,29 @@ index 211b9f80..517146cc 100644
 +  return Bool(ctx->LockInputSpan(pos, count, text));
 +}
 +
++RIME_API void RimeClearQueryStateCache(void) {
++  Table::ClearAllQueryStateCaches();
++}
++
  // output
  
  static void rime_candidate_copy(RimeCandidate* dest, const an<Candidate>& src) {
-@@ -1041,6 +1096,9 @@ RIME_API RimeApi* rime_get_api() {
+@@ -1041,6 +1101,10 @@ RIME_API RimeApi* rime_get_api() {
      s_api.process_key = &RimeProcessKey;
      s_api.commit_composition = &RimeCommitComposition;
      s_api.clear_composition = &RimeClearComposition;
 +    s_api.replace_input = &RimeReplaceInput;
 +    s_api.replace_input_span = &RimeReplaceInputSpan;
 +    s_api.lock_input_span = &RimeLockInputSpan;
++    s_api.clear_query_state_cache = &RimeClearQueryStateCache;
      s_api.get_commit = &RimeGetCommit;
      s_api.free_commit = &RimeFreeCommit;
      s_api.get_context = &RimeGetContext;
 diff --git a/src/rime_api.h b/src/rime_api.h
-index 24c4404e..fb1b94bc 100644
+index 24c4404..6d49088 100644
 --- a/src/rime_api.h
 +++ b/src/rime_api.h
-@@ -266,6 +266,58 @@ RIME_API Bool RimeProcessKey(RimeSessionId session_id, int keycode, int mask);
+@@ -266,6 +266,65 @@ RIME_API Bool RimeProcessKey(RimeSessionId session_id, int keycode, int mask);
  RIME_API Bool RimeCommitComposition(RimeSessionId session_id);
  RIME_API void RimeClearComposition(RimeSessionId session_id);
  
@@ -4487,10 +4581,17 @@ index 24c4404e..fb1b94bc 100644
 +RIME_API Bool RimeLockInputSpan(RimeSessionId session_id, size_t pos,
 +                                size_t count, const char* text);
 +
++/*!
++ * Release transient in-memory query caches across loaded dictionary tables
++ * (e.g. on iOS didReceiveMemoryWarning). Safe to call at any time; does not
++ * modify dictionaries or user learning state.
++ */
++RIME_API void RimeClearQueryStateCache(void);
++
  // Output
  
  RIME_API Bool RimeGetCommit(RimeSessionId session_id, RimeCommit* commit);
-@@ -556,6 +608,31 @@ typedef struct rime_api_t {
+@@ -556,6 +615,38 @@ typedef struct rime_api_t {
    Bool (*delete_candidate)(RimeSessionId session_id, size_t index);
    //! delete a candidate from current page.
    Bool (*delete_candidate_on_current_page)(RimeSessionId session_id, size_t index);
@@ -4519,6 +4620,13 @@ index 24c4404e..fb1b94bc 100644
 +   */
 +  Bool (*lock_input_span)(RimeSessionId session_id, size_t pos,
 +                          size_t count, const char* text);
++
++  //! Release transient in-memory table query caches across loaded tables.
++  /*!
++   *  See RimeClearQueryStateCache(). Added in fork (Wave 0 / P0-3);
++   *  appended at the end of the struct to preserve ABI layout.
++   */
++  void (*clear_query_state_cache)(void);
  } RimeApi;
  
  //! API entry
